@@ -45,6 +45,11 @@ import kotlin.math.roundToLong
 class MainActivity : AppCompatActivity() {
 
     private val GEMINI_MODEL = "gemini-3-flash-preview"
+    private val SEARCH_FALLBACK_MODELS = listOf(
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview"
+    )
     private val PREFS_NAME = "reanime_prefs"
     private val KEY_GEMINI_API = "gemini_api_key"
 
@@ -76,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var playerTopCssPx: Float = -1f
     @Volatile private var playerBottomCssPx: Float = -1f
     @Volatile private var isTranslating: Boolean = false
+    @Volatile private var isSearchingTitle: Boolean = false
     private var lastLayoutFullscreenMode: Boolean? = null
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
@@ -201,29 +207,30 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (isSearchingTitle) return
+
         val apiKey = getSavedApiKey()
         if (apiKey.isBlank()) {
             Toast.makeText(this, "한글 검색 변환을 위해 먼저 + 버튼에서 Gemini API 키를 등록해 주세요.", Toast.LENGTH_LONG).show()
             return
         }
 
-        Toast.makeText(this, "'$koreanQuery' 영문 애니 제목 변환 검색 중...", Toast.LENGTH_SHORT).show()
+        isSearchingTitle = true
+        Toast.makeText(this, "'$koreanQuery' 영문 제목 변환 검색 중...", Toast.LENGTH_SHORT).show()
 
         scope.launch(Dispatchers.IO) {
             try {
                 val prompt = """
-                    Convert this Korean anime title (or partial title) into its exact official English or Romaji title used on anime streaming sites (like MyAnimeList / AniList / Reanime).
-                    Rules:
-                    - Output ONLY the single best search title string, nothing else.
-                    - Do not include quotes, explanations, or markdown.
-                    - Example: "드래곤볼" -> "Dragon Ball"
-                    - Example: "장송의 프리렌" -> "Frieren: Beyond Journey's End"
-                    - Example: "귀멸의 칼날" -> "Demon Slayer: Kimetsu no Yaiba"
-                    - Example: "주술회전" -> "Jujutsu Kaisen"
+                    Convert this Korean anime title into its exact official English or Romaji title used on MyAnimeList / AniList.
+                    Output ONLY the single best title string, nothing else. No quotes, no explanations.
+                    Examples:
+                    "드래곤볼" -> Dragon Ball
+                    "블랙클로버" -> Black Clover
+                    "장송의 프리렌" -> Frieren: Beyond Journey's End
+                    "귀멸의 칼날" -> Demon Slayer: Kimetsu no Yaiba
                     Korean query: $koreanQuery
                 """.trimIndent()
 
-                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
                 val requestJson = JSONObject().apply {
                     put("contents", JSONArray().apply {
                         put(JSONObject().apply {
@@ -235,35 +242,47 @@ class MainActivity : AppCompatActivity() {
                     })
                     put("generationConfig", JSONObject().apply {
                         put("temperature", 0.1)
-                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     })
                 }
 
-                val req = Request.Builder()
-                    .url(endpoint)
-                    .addHeader("x-goog-api-key", apiKey)
-                    .addHeader("Content-Type", "application/json")
-                    .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
-                    .build()
+                var translatedTitle = ""
+                var lastErr = ""
 
-                val respStr = httpClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string() ?: ""
-                    if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
-                    body
+                for (modelName in SEARCH_FALLBACK_MODELS) {
+                    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent"
+                    val req = Request.Builder()
+                        .url(endpoint)
+                        .addHeader("x-goog-api-key", apiKey)
+                        .addHeader("Content-Type", "application/json")
+                        .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+
+                    val result = httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string() ?: ""
+                        if (resp.isSuccessful) {
+                            Pair(true, body)
+                        } else {
+                            lastErr = "HTTP ${resp.code}"
+                            Pair(false, body)
+                        }
+                    }
+
+                    if (result.first) {
+                        translatedTitle = JSONObject(result.second)
+                            .getJSONArray("candidates")
+                            .getJSONObject(0)
+                            .getJSONObject("content")
+                            .getJSONArray("parts")
+                            .getJSONObject(0)
+                            .getString("text")
+                            .trim()
+                            .removeSurrounding("\"")
+                            .lineSequence()
+                            .firstOrNull()
+                            ?.trim() ?: ""
+                        if (translatedTitle.isNotEmpty()) break
+                    }
                 }
-
-                val translatedTitle = JSONObject(respStr)
-                    .getJSONArray("candidates")
-                    .getJSONObject(0)
-                    .getJSONObject("content")
-                    .getJSONArray("parts")
-                    .getJSONObject(0)
-                    .getString("text")
-                    .trim()
-                    .removeSurrounding("\"")
-                    .lineSequence()
-                    .firstOrNull()
-                    ?.trim() ?: ""
 
                 if (translatedTitle.isNotEmpty()) {
                     searchTitleCache[koreanQuery] = translatedTitle
@@ -271,11 +290,17 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this@MainActivity, "검색 실행: $translatedTitle", Toast.LENGTH_SHORT).show()
                         applyTranslatedSearchToWeb(translatedTitle)
                     }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "한글 제목 변환 실패 ($lastErr) — 잠시 후 다시 시도해 주세요.", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "한글 제목 변환 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "한글 제목 변환 오류: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
+            } finally {
+                isSearchingTitle = false
             }
         }
     }
@@ -299,29 +324,22 @@ class MainActivity : AppCompatActivity() {
                     targetInput.dispatchEvent(new Event('input', { bubbles: true }));
                     targetInput.dispatchEvent(new Event('change', { bubbles: true }));
 
-                    // 1) Reanime 검색 페이지의 'Apply' 버튼 자동 클릭
                     setTimeout(function() {
                         const clickables = Array.from(document.querySelectorAll('button, a, div[role="button"], span'));
-                        const applyBtn = clickables.find(el => {
+                        // 서치 페이지의 'Apply' 또는 홈 화면의 'Filter' 버튼 찾기
+                        const actionBtn = clickables.find(el => {
                             const txt = (el.textContent || '').trim();
-                            return txt === 'Apply' && el.offsetParent !== null;
+                            return (txt === 'Apply' || txt.startsWith('Filter')) && el.offsetParent !== null;
                         });
-                        if (applyBtn) {
-                            applyBtn.click();
-                            const innerBtn = applyBtn.querySelector('button') || applyBtn.parentElement?.querySelector('button');
+                        if (actionBtn) {
+                            actionBtn.click();
+                            const innerBtn = actionBtn.querySelector('button') || actionBtn.parentElement?.querySelector('button');
                             if (innerBtn) innerBtn.click();
                         }
 
-                        // 2) Apply 버튼이 없거나 반응이 없을 경우 엔터 및 검색 URL 직접 이동 병행
                         targetInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                         targetInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-
-                        if (!applyBtn && window.location.pathname.includes('search')) {
-                            const url = new URL(window.location.href);
-                            url.searchParams.set('keyword', title);
-                            window.location.href = url.toString();
-                        }
-                    }, 120);
+                    }, 150);
                 } else {
                     window.location.href = 'https://reanime.cz/search?keyword=' + encodeURIComponent(title);
                 }
@@ -820,10 +838,12 @@ class MainActivity : AppCompatActivity() {
 
                 if (window === window.top) {
                     let lastKoreanSearchTs = 0;
+                    let lastKoreanSearchWord = "";
                     function tryInterceptKoreanSearch(rawVal, eventToCancel) {
-                        if (!rawVal || !/[가-힣]/.test(rawVal)) return false;
+                        const trimmed = (rawVal || "").trim();
+                        if (!trimmed || !/[가-힣]/.test(trimmed)) return false;
                         const now = Date.now();
-                        if (now - lastKoreanSearchTs < 1200) {
+                        if (trimmed === lastKoreanSearchWord && (now - lastKoreanSearchTs < 3000)) {
                             if (eventToCancel) {
                                 eventToCancel.preventDefault();
                                 eventToCancel.stopPropagation();
@@ -831,12 +851,13 @@ class MainActivity : AppCompatActivity() {
                             return true;
                         }
                         lastKoreanSearchTs = now;
+                        lastKoreanSearchWord = trimmed;
                         if (eventToCancel) {
                             eventToCancel.preventDefault();
                             eventToCancel.stopPropagation();
                         }
                         if (window.AndroidBridge) {
-                            window.AndroidBridge.onKoreanSearchQuery(rawVal.trim());
+                            window.AndroidBridge.onKoreanSearchQuery(trimmed);
                         }
                         return true;
                     }
@@ -862,7 +883,7 @@ class MainActivity : AppCompatActivity() {
                         const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"], a, div') : null;
                         if (!btn) return;
                         const txt = (btn.textContent || '').trim();
-                        if (txt === 'Apply' || btn.closest('form, header, nav, [class*="search" i], [id*="search" i]')) {
+                        if (txt === 'Apply' || txt.startsWith('Filter') || btn.closest('form, header, nav, [class*="search" i], [id*="search" i]')) {
                             const inp = document.querySelector('input[placeholder*="Type to search" i], input[type="search"], input[type="text"]');
                             if (inp && inp.value && /[가-힣]/.test(inp.value)) {
                                 tryInterceptKoreanSearch(inp.value, e);
@@ -1317,7 +1338,7 @@ class MainActivity : AppCompatActivity() {
                     Rules:
                     1. Translate accurately into natural Korean conversational tone (구어체) matching character context.
                     2. Convert Japanese/Korean names in Western order (Given + Family) to Family + Given order (e.g., "Tanjiro Kamado" -> "카마도 탄지로").
-                    3. Watch out for reversed/mirrored on-screen text (sign/typesetting) written backwards in English (e.g., "ESRUC" is "CURSE" backwards -> translate as "저주", "TAEHT" -> "그것" etc.). Never leave reversed English words untranslated.
+                    3. Watch out for reversed/mirrored on-screen text (sign/typesetting) written backwards in English (e.g., "ESRUC" is "CURSE" backwards -> translate as "저주"). Never leave reversed English words untranslated.
                     4. Keep ASS tags like {\i1} or \N intact.
                     5. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
                 """.trimIndent()
