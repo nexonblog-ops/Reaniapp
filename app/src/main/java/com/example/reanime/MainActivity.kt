@@ -3,13 +3,10 @@ package com.example.reanime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
-import android.util.AttributeSet
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
@@ -148,7 +145,6 @@ class MainActivity : AppCompatActivity() {
         menuContainer = findViewById(R.id.menuContainer)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
 
-        // 검은 박스 없이도 밝은 배경에서 글자가 선명히 보이도록 진한 검은 외곽선 그림자 보강
         tvNativeSubtitle.setShadowLayer(6f, 2f, 2f, Color.BLACK)
 
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
@@ -298,9 +294,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 크로스 오리진 iframe을 포함한 모든 프레임 시작 시점에 주입:
-     * 1) 비디오 currentTime을 상위로 보고
-     * 2) 한글 자막이 활성화되면 iframe 내부의 기존 영자막(textTracks, ::cue, 자막 DOM)을 즉시 숨김
+     * 크로스 오리진 iframe 포함 모든 프레임 시작 시점에 주입:
+     * - 플레이어 컨테이너를 가리는 와일드카드 선택자 제거 (비디오 화면 정상 유지)
+     * - 오직 video.textTracks 및 자막 렌더링 전용 요소(::cue, .jw-captions 등)만 숨김
      */
     private fun registerUniversalIframeScript() {
         val universalJs = """
@@ -316,8 +312,7 @@ class MainActivity : AppCompatActivity() {
                                 video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; text-shadow: none !important; }
                                 video::-webkit-media-text-track-container { display: none !important; opacity: 0 !important; }
                                 video::-webkit-media-text-track-display { display: none !important; opacity: 0 !important; }
-                                .jw-captions, .jw-text-track-display, .vjs-text-track-display, .plyr__captions,
-                                [class*="caption"], [class*="subtitle"], [id*="caption"], [id*="subtitle"] {
+                                .jw-captions, .jw-text-track-display, .vjs-text-track-display, .plyr__captions {
                                     display: none !important;
                                     opacity: 0 !important;
                                     visibility: hidden !important;
@@ -363,7 +358,6 @@ class MainActivity : AppCompatActivity() {
                         if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
                             shouldHide = true;
                             window.__reanimeHideSub = true;
-                            // 모든 하위 iframe에 자막 숨김 신호 브로드캐스트
                             document.querySelectorAll('iframe').forEach(function(f) {
                                 try { f.contentWindow.postMessage({ __reanimeSetHideSub: true }, '*'); } catch(e) {}
                             });
@@ -419,7 +413,7 @@ class MainActivity : AppCompatActivity() {
         val js = """
             (function() {
                 const adStyle = document.createElement('style');
-                adStyle.innerHTML = 'iframe[src*="ads"], div[id*="ad-"], div[class*="ad-banner"], .adsbygoogle, [id*="popunder"], [class*="overlay-ad"] { display: none !important; visibility: hidden !important; height: 0 !important; }';
+                adStyle.innerHTML = '.adsbygoogle, [id*="popunder"], [class*="overlay-ad"] { display: none !important; visibility: hidden !important; height: 0 !important; }';
                 document.head.appendChild(adStyle);
             })();
         """.trimIndent()
