@@ -16,7 +16,7 @@
         android:background="#000000"
         android:visibility="gone" />
 
-    <!-- 검은 박스 없이 기존 영자막 위치(하단 18dp)에 선명한 외곽선으로 표시 -->
+    <!-- 검은 박스 없이 기존 영자막 위치에 선명한 외곽선으로 표시 -->
     <TextView
         android:id="@+id/tvNativeSubtitle"
         android:layout_width="wrap_content"
@@ -67,15 +67,16 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:alpha="0.92"
+            android:alpha="0.94"
             android:background="#181818"
+            android:gravity="center_horizontal"
             android:orientation="vertical"
             android:padding="6dp"
             android:visibility="gone">
 
             <Button
                 android:id="@+id/btnAiTranslate"
-                android:layout_width="96dp"
+                android:layout_width="116dp"
                 android:layout_height="36dp"
                 android:layout_marginBottom="4dp"
                 android:backgroundTint="#1E62D0"
@@ -85,7 +86,7 @@
 
             <Button
                 android:id="@+id/btnLoadAss"
-                android:layout_width="96dp"
+                android:layout_width="116dp"
                 android:layout_height="36dp"
                 android:layout_marginBottom="4dp"
                 android:backgroundTint="#2C2C2C"
@@ -95,12 +96,98 @@
 
             <Button
                 android:id="@+id/btnApiKey"
-                android:layout_width="96dp"
+                android:layout_width="116dp"
                 android:layout_height="36dp"
+                android:layout_marginBottom="6dp"
                 android:backgroundTint="#2C2C2C"
                 android:text="API 키"
                 android:textColor="#D4FF00"
                 android:textSize="12sp" />
+
+            <!-- 자막 싱크 표시 (누르면 0.0초로 초기화) -->
+            <TextView
+                android:id="@+id/tvSyncOffset"
+                android:layout_width="116dp"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="4dp"
+                android:background="#242424"
+                android:gravity="center"
+                android:paddingVertical="3dp"
+                android:text="싱크: 0.0s (초기화)"
+                android:textColor="#D4FF00"
+                android:textSize="11sp" />
+
+            <!-- -0.1초 / +0.1초 미세 조절 -->
+            <LinearLayout
+                android:layout_width="116dp"
+                android:layout_height="32dp"
+                android:layout_marginBottom="3dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnSyncMinus01"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="2dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#333333"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="-0.1s"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnSyncPlus01"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginStart="2dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#333333"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="+0.1s"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- -1초 / +1초 단위 조절 -->
+            <LinearLayout
+                android:layout_width="116dp"
+                android:layout_height="32dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnSyncMinus1"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="2dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#333333"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="-1s"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnSyncPlus1"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginStart="2dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#333333"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:text="+1s"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
         </LinearLayout>
     </LinearLayout>
 
