@@ -17,6 +17,7 @@
         android:background="#000000"
         android:visibility="gone" />
 
+    <!-- [위치 1] 자막 TextView: 배경 투명(#00000000), 크기·위치는 MainActivity에서 동적 제어 -->
     <TextView
         android:id="@+id/tvNativeSubtitle"
         android:layout_width="wrap_content"
@@ -33,7 +34,7 @@
         android:paddingBottom="4dp"
         android:text=""
         android:textColor="#FFFFFF"
-        android:textSize="14.5sp"
+        android:textSize="20sp"
         android:textStyle="bold"
         android:visibility="gone" />
 
@@ -293,7 +294,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:paddingTop="10dp">
+            android:paddingTop="8dp"
+            android:paddingBottom="6dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -373,6 +375,101 @@
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:text="+1.0s"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#333333" />
+
+        <!-- [위치 2] 4. 자막 크기 및 위치 조절 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingTop="8dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingBottom="6dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="4. 자막 크기 · 위치"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvSubStyleInfo"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="크기: 26sp | 위치: +24dp (초기화)"
+                    android:textColor="#81D4FA"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnFontMinus"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#2C2C2C"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="글씨 -"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/btnFontPlus"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#2C2C2C"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="글씨 +"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/btnPosUp"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#2C2C2C"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="위로 ▲"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/btnPosDown"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#2C2C2C"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="아래 ▼"
                     android:textColor="#FFFFFF"
                     android:textSize="11.5sp" />
             </LinearLayout>
