@@ -61,7 +61,6 @@ class MainActivity : AppCompatActivity() {
     )
     private val PREFS_NAME = "reanime_prefs"
     private val KEY_GEMINI_API = "gemini_api_key"
-    // [위치 A] 자막 크기·위치 프리퍼런스 키
     private val KEY_SUB_FONT_SP = "subtitle_font_sp"
     private val KEY_SUB_POS_DP = "subtitle_pos_dp"
 
@@ -76,7 +75,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLoadedSubInfo: TextView
     private lateinit var tvDetectedSubCount: TextView
     private lateinit var tvSyncOffset: TextView
-    // [위치 A] 크기·위치 안내 텍스트뷰
     private lateinit var tvSubStyleInfo: TextView
     private lateinit var layoutTranslateProgress: LinearLayout
     private lateinit var pbTranslateProgress: ProgressBar
@@ -102,7 +100,6 @@ class MainActivity : AppCompatActivity() {
     private var lastLayoutFullscreenMode: Boolean? = null
     private var lastLayoutControlsState: Boolean? = null
 
-    // [위치 A] 현재 자막 크기(sp) 및 세로 위치 오프셋(dp, +면 위로 올림 / -면 아래로 내림)
     private var subtitleFontSizeSp: Float = 26f
     private var subtitlePosOffsetDp: Float = 24f
 
@@ -324,8 +321,76 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {}
 
-            promptManualAnissiaSearch(detectedTitle, detectedEp)
+            if (detectedTitle.isNotBlank()) {
+                searchAnissiaByOriginalOrEnglishTitle(detectedTitle, detectedEp)
+            } else {
+                promptManualAnissiaSearch("", detectedEp)
+            }
         }
+    }
+
+    // 영문/로마자 제목으로 AniList에서 일본어 원제(native), 로마자(romaji), 영문(english) 후보를 수집
+    private fun resolveOriginalAndEnglishCandidates(rawTitle: String): List<String> {
+        val candidates = linkedSetOf<String>()
+        val cleaned = rawTitle.trim()
+        if (cleaned.isNotBlank()) {
+            candidates.add(cleaned)
+        }
+
+        try {
+            val gql = """
+                query (${'$'}search: String) {
+                  Page(perPage: 5) {
+                    media(search: ${'$'}search, type: ANIME) {
+                      title { native romaji english }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val payload = JSONObject().apply {
+                put("query", gql)
+                put("variables", JSONObject().put("search", cleaned))
+            }
+            val req = Request.Builder()
+                .url("https://graphql.anilist.co")
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Accept", "application/json")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: ""
+                    val mediaArr = JSONObject(body)
+                        .optJSONObject("data")
+                        ?.optJSONObject("Page")
+                        ?.optJSONArray("media")
+
+                    if (mediaArr != null) {
+                        for (i in 0 until mediaArr.length()) {
+                            val titleObj = mediaArr.getJSONObject(i).optJSONObject("title") ?: continue
+                            val nativeTitle = titleObj.optString("native", "").trim()
+                            val romajiTitle = titleObj.optString("romaji", "").trim()
+                            val englishTitle = titleObj.optString("english", "").trim()
+
+                            if (nativeTitle.isNotBlank() && nativeTitle != "null") candidates.add(nativeTitle)
+                            if (romajiTitle.isNotBlank() && romajiTitle != "null") candidates.add(romajiTitle)
+                            if (englishTitle.isNotBlank() && englishTitle != "null") candidates.add(englishTitle)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        val expanded = linkedSetOf<String>()
+        for (item in candidates) {
+            expanded.add(item)
+            val shortWords = item.split(Regex("""\s+""")).filter { it.isNotBlank() }.take(2).joinToString(" ")
+            if (shortWords.length >= 2 && shortWords != item) {
+                expanded.add(shortWords)
+            }
+        }
+        return expanded.toList()
     }
 
     private fun queryAnissiaAnimeList(keyword: String): List<AnissiaAnimeItem> {
@@ -397,60 +462,75 @@ class MainActivity : AppCompatActivity() {
         return list
     }
 
-    private fun promptManualAnissiaSearch(detectedTitle: String, episodeNum: String) {
-        val epHint = if (episodeNum.isNotBlank()) " (현재 ${episodeNum}화)" else ""
-        val input = EditText(this).apply {
-            hint = "한국어 애니 제목 입력 (예: 장송의 프리렌)"
-            setText("")
-            setPadding(48, 32, 48, 32)
-        }
+    // 영문/로마자/일문 원제 후보로 애니시아 자동 조회
+    private fun searchAnissiaByOriginalOrEnglishTitle(detectedTitle: String, episodeNum: String) {
+        setStatus("애니시아 자동 조회 중: '$detectedTitle'...")
+        Toast.makeText(this, "'$detectedTitle' 원제/영문 후보 자동 조회 중...", Toast.LENGTH_SHORT).show()
 
-        val msgText = if (detectedTitle.isNotBlank()) {
-            "감지된 작품: $detectedTitle$epHint\n애니시아(anissia.net)에서 검색할 한국어 제목을 입력하세요."
-        } else {
-            "애니시아(anissia.net)에서 검색할 한국어 제목을 입력하세요.$epHint"
-        }
+        scope.launch(Dispatchers.IO) {
+            val candidates = resolveOriginalAndEnglishCandidates(detectedTitle)
+            var foundAnimes = emptyList<AnissiaAnimeItem>()
+            var matchedKeyword = detectedTitle
 
-        AlertDialog.Builder(this)
-            .setTitle("애니시아 자막 검색")
-            .setMessage(msgText)
-            .setView(input)
-            .setPositiveButton("검색") { _, _ ->
-                val q = input.text.toString().trim()
-                if (q.isNotEmpty()) {
-                    searchAnissiaKeyword(q, episodeNum)
+            for (kw in candidates) {
+                val res = queryAnissiaAnimeList(kw)
+                if (res.isNotEmpty()) {
+                    foundAnimes = res
+                    matchedKeyword = kw
+                    break
                 }
             }
-            .setNegativeButton("취소", null)
-            .show()
-    }
 
-    private fun searchAnissiaKeyword(query: String, episodeNum: String) {
-        setStatus("애니시아 '$query' 검색 중...")
-        scope.launch(Dispatchers.IO) {
-            val list = queryAnissiaAnimeList(query)
             withContext(Dispatchers.Main) {
-                if (list.isEmpty()) {
-                    setStatus("애니시아 검색 결과 없음: '$query'")
-                    Toast.makeText(this@MainActivity, "'$query' 검색 결과가 없습니다.", Toast.LENGTH_SHORT).show()
-                    promptManualAnissiaSearch(query, episodeNum)
-                } else if (list.size == 1) {
-                    loadAndShowAnissiaCaptions(list[0], episodeNum)
+                if (foundAnimes.isEmpty()) {
+                    setStatus("자동 조회 결과 없음 — 직접 검색창 열기")
+                    promptManualAnissiaSearch(detectedTitle, episodeNum)
+                } else if (foundAnimes.size == 1) {
+                    loadAndShowAnissiaCaptions(foundAnimes[0], episodeNum)
                 } else {
-                    val titles = list.map { "${it.subject} (자막 ${it.captionCount}개)" }.toTypedArray()
+                    val titles = foundAnimes.map {
+                        val orig = if (it.originalSubject.isNotBlank()) " / ${it.originalSubject}" else ""
+                        "${it.subject}$orig (자막 ${it.captionCount}개)"
+                    }.toMutableList()
+                    titles.add("🔍 다른 제목으로 직접 검색...")
+
                     AlertDialog.Builder(this@MainActivity)
-                        .setTitle("작품 선택 ('$query')")
-                        .setItems(titles) { _, idx ->
-                            loadAndShowAnissiaCaptions(list[idx], episodeNum)
-                        }
-                        .setNeutralButton("다시 입력") { _, _ ->
-                            promptManualAnissiaSearch(query, episodeNum)
+                        .setTitle("애니시아 후보 선택 ($matchedKeyword)")
+                        .setItems(titles.toTypedArray()) { _, idx ->
+                            if (idx < foundAnimes.size) {
+                                loadAndShowAnissiaCaptions(foundAnimes[idx], episodeNum)
+                            } else {
+                                promptManualAnissiaSearch(detectedTitle, episodeNum)
+                            }
                         }
                         .setNegativeButton("취소", null)
                         .show()
                 }
             }
         }
+    }
+
+    private fun promptManualAnissiaSearch(detectedTitle: String, episodeNum: String) {
+        val epHint = if (episodeNum.isNotBlank()) " (현재 ${episodeNum}화)" else ""
+        val input = EditText(this).apply {
+            hint = "작품 제목 입력 (한글 / 영문 / 일문 원제)"
+            setText(detectedTitle)
+            setSelection(text.length)
+            setPadding(48, 32, 48, 32)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("애니시아 자막 검색$epHint")
+            .setMessage("자동 조회할 제목을 확인하거나 수정해 검색하세요.")
+            .setView(input)
+            .setPositiveButton("검색") { _, _ ->
+                val q = input.text.toString().trim()
+                if (q.isNotEmpty()) {
+                    searchAnissiaByOriginalOrEnglishTitle(q, episodeNum)
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun loadAndShowAnissiaCaptions(anime: AnissiaAnimeItem, targetEpisode: String) {
@@ -485,7 +565,7 @@ class MainActivity : AppCompatActivity() {
                         openAnissiaCaptionDownloader(sorted[idx])
                     }
                     .setNeutralButton("다른 제목 검색") { _, _ ->
-                        promptManualAnissiaSearch(anime.subject, targetEpisode)
+                        promptManualAnissiaSearch(anime.originalSubject.ifBlank { anime.subject }, targetEpisode)
                     }
                     .setNegativeButton("닫기", null)
                     .show()
@@ -983,7 +1063,6 @@ class MainActivity : AppCompatActivity() {
         tvLoadedSubInfo = findViewById(R.id.tvLoadedSubInfo)
         tvDetectedSubCount = findViewById(R.id.tvDetectedSubCount)
         tvSyncOffset = findViewById(R.id.tvSyncOffset)
-        // [위치 B] tvSubStyleInfo 바인딩 및 저장된 크기·위치 불러오기
         tvSubStyleInfo = findViewById(R.id.tvSubStyleInfo)
         layoutTranslateProgress = findViewById(R.id.layoutTranslateProgress)
         pbTranslateProgress = findViewById(R.id.pbTranslateProgress)
@@ -1065,7 +1144,6 @@ class MainActivity : AppCompatActivity() {
             setStatus("자막 싱크가 0.0초로 초기화되었습니다.")
         }
 
-        // [위치 B] 자막 크기·위치 조절 버튼 및 초기화 리스너
         findViewById<Button>(R.id.btnFontMinus).setOnClickListener {
             subtitleFontSizeSp = (subtitleFontSizeSp - 2f).coerceAtLeast(12f)
             saveSubStylePrefs()
@@ -1259,7 +1337,6 @@ class MainActivity : AppCompatActivity() {
         tvSyncOffset.text = String.format(Locale.US, "싱크: %s%.1fs (터치 시 초기화)", sign, syncOffsetSec)
     }
 
-    // [위치 C] 크기·위치 저장 및 라벨 갱신 헬퍼
     private fun saveSubStylePrefs() {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putFloat(KEY_SUB_FONT_SP, subtitleFontSizeSp)
@@ -1653,7 +1730,6 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
-    // [위치 C] 자막 크기 및 세로 위치 반영 함수
     private fun updateSubtitlePositionInstant(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
         val controlsShown = isPlayerControlsVisible
