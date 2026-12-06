@@ -1,0 +1,6 @@
+{
+  "versionCode": 2,
+  "versionName": "1.1.0",
+  "apkUrl": "https://github.com/nexonblog-ops/Reaniapp/releases/download/v1.1.0/app-release.apk",
+  "notes": "자막 싱크 보완, 메뉴 자동 닫기 및 앱 자동 업데이트 추가"
+}
