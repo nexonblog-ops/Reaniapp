@@ -39,10 +39,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
 import kotlin.math.roundToLong
 
 class MainActivity : AppCompatActivity() {
@@ -127,12 +129,53 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ZIP 시그니처(PK..) 확인 후 내부 자막 파일(.smi/.ass/.srt/.vtt) 자동 추출
+    private fun extractSubtitleFromZipIfNeeded(bytes: ByteArray): Pair<ByteArray, Boolean> {
+        val isZip = bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
+        if (!isZip) return Pair(bytes, false)
+
+        var fallbackBytes: ByteArray? = null
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val nameLower = entry.name.lowercase()
+                    val isSubExt = nameLower.endsWith(".ass") ||
+                        nameLower.endsWith(".smi") ||
+                        nameLower.endsWith(".srt") ||
+                        nameLower.endsWith(".vtt")
+
+                    if (isSubExt) {
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        var len: Int
+                        while (zis.read(buf).also { len = it } != -1) {
+                            out.write(buf, 0, len)
+                        }
+                        val extracted = out.toByteArray()
+                        if (fallbackBytes == null) fallbackBytes = extracted
+                        // 다화(多話) ZIP일 경우 첫 번째 자막 또는 한국어/본편 우선
+                        if (extracted.isNotEmpty()) {
+                            return Pair(extracted, true)
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        return if (fallbackBytes != null) Pair(fallbackBytes!!, true) else Pair(bytes, true)
+    }
+
     private fun applySubtitleBytes(bytes: ByteArray, sourceLabel: String): Boolean {
-        val decoded = decodeSubtitleBytes(bytes)
+        val (unpackedBytes, wasZip) = extractSubtitleFromZipIfNeeded(bytes)
+        val finalLabel = if (wasZip) "$sourceLabel(ZIP해제)" else sourceLabel
+
+        val decoded = decodeSubtitleBytes(unpackedBytes)
         val normalizedAss = normalizeAnySubtitleToAss(decoded)
         val parsed = parseAssToCues(normalizedAss)
         if (parsed.isEmpty()) {
-            setStatus("자막 파일에서 대사를 찾지 못했습니다.")
+            setStatus(if (wasZip) "ZIP 안에 자막 파일(.smi/.ass/.srt)이 없거나 읽을 수 없습니다." else "자막 파일에서 대사를 찾지 못했습니다.")
             return false
         }
 
@@ -141,9 +184,9 @@ class MainActivity : AppCompatActivity() {
         enableHideOriginalSubtitlesFlag()
 
         runOnUiThread {
-            tvLoadedSubInfo.text = "$sourceLabel 완료: 총 ${parsed.size}줄 적용됨"
-            tvStatusBanner.text = "$sourceLabel 자막 적용 완료 (${parsed.size}줄)"
-            Toast.makeText(this, "$sourceLabel 자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
+            tvLoadedSubInfo.text = "$finalLabel 완료: 총 ${parsed.size}줄 적용됨"
+            tvStatusBanner.text = "$finalLabel 자막 적용 완료 (${parsed.size}줄)"
+            Toast.makeText(this, "$finalLabel 자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
         }
         return true
     }
@@ -262,78 +305,9 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {}
 
-            if (detectedTitle.isNotBlank()) {
-                searchAnissiaByAutoTitle(detectedTitle, detectedEp)
-            } else {
-                promptManualAnissiaSearch("", detectedEp)
-            }
+            // 영문 제목을 기계번역하면 엉뚱한 한국어가 나오므로, 바로 수동/확인 검색창에 띄워 정확한 제목으로 찾게 함
+            promptManualAnissiaSearch(detectedTitle, detectedEp)
         }
-    }
-
-    private fun resolveKoreanTitleForAnissia(englishOrRomajiTitle: String): List<String> {
-        val candidates = linkedSetOf<String>()
-        try {
-            val gql = """
-                query (${'$'}search: String) {
-                  Page(perPage: 5) {
-                    media(search: ${'$'}search, type: ANIME) {
-                      title { native romaji english }
-                      synonyms
-                    }
-                  }
-                }
-            """.trimIndent()
-            val payload = JSONObject().apply {
-                put("query", gql)
-                put("variables", JSONObject().put("search", englishOrRomajiTitle))
-            }
-            val req = Request.Builder()
-                .url("https://graphql.anilist.co")
-                .addHeader("Content-Type", "application/json")
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: ""
-                    val list = JSONObject(body).optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
-                    if (list != null) {
-                        for (i in 0 until list.length()) {
-                            val item = list.getJSONObject(i)
-                            val syns = item.optJSONArray("synonyms")
-                            if (syns != null) {
-                                for (j in 0 until syns.length()) {
-                                    val s = syns.optString(j, "")
-                                    if (s.any { it in '\uAC00'..'\uD7A3' }) {
-                                        candidates.add(s.trim())
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-
-        try {
-            val encoded = URLEncoder.encode(englishOrRomajiTitle, "UTF-8")
-            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ko&dt=t&q=$encoded"
-            val req = Request.Builder().url(url).addHeader("User-Agent", "Mozilla/5.0").build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val rootArr = JSONArray(resp.body?.string() ?: "")
-                    val sentences = rootArr.getJSONArray(0)
-                    val sb = StringBuilder()
-                    for (i in 0 until sentences.length()) {
-                        sb.append(sentences.getJSONArray(i).getString(0))
-                    }
-                    val ko = sb.toString().trim()
-                    if (ko.isNotBlank()) candidates.add(ko)
-                }
-            }
-        } catch (_: Exception) {}
-
-        candidates.add(englishOrRomajiTitle)
-        return candidates.toList()
     }
 
     private fun queryAnissiaAnimeList(keyword: String): List<AnissiaAnimeItem> {
@@ -405,96 +379,60 @@ class MainActivity : AppCompatActivity() {
         return list
     }
 
-    private fun searchAnissiaByAutoTitle(detectedTitle: String, episodeNum: String) {
-        setStatus("애니시아 자막 검색 중: '$detectedTitle'...")
-        Toast.makeText(this, "애니시아에서 '$detectedTitle' 자막 검색 중...", Toast.LENGTH_SHORT).show()
+    private fun promptManualAnissiaSearch(detectedTitle: String, episodeNum: String) {
+        val epHint = if (episodeNum.isNotBlank()) " (현재 ${episodeNum}화)" else ""
+        val input = EditText(this).apply {
+            hint = "한국어 애니 제목 입력 (예: 장송의 프리렌)"
+            setText("")
+            setPadding(48, 32, 48, 32)
+        }
 
-        scope.launch(Dispatchers.IO) {
-            val keywords = resolveKoreanTitleForAnissia(detectedTitle)
-            var foundAnimes = emptyList<AnissiaAnimeItem>()
-            var matchedKeyword = detectedTitle
+        val msgText = if (detectedTitle.isNotBlank()) {
+            "감지된 작품: $detectedTitle$epHint\n애니시아(anissia.net)에서 검색할 한국어 제목을 입력하세요."
+        } else {
+            "애니시아(anissia.net)에서 검색할 한국어 제목을 입력하세요.$epHint"
+        }
 
-            for (kw in keywords) {
-                val res = queryAnissiaAnimeList(kw)
-                if (res.isNotEmpty()) {
-                    foundAnimes = res
-                    matchedKeyword = kw
-                    break
-                }
-                val shortKw = kw.split(" ").take(2).joinToString(" ")
-                if (shortKw.length >= 2 && shortKw != kw) {
-                    val resShort = queryAnissiaAnimeList(shortKw)
-                    if (resShort.isNotEmpty()) {
-                        foundAnimes = resShort
-                        matchedKeyword = shortKw
-                        break
-                    }
+        AlertDialog.Builder(this)
+            .setTitle("애니시아 자막 검색")
+            .setMessage(msgText)
+            .setView(input)
+            .setPositiveButton("검색") { _, _ ->
+                val q = input.text.toString().trim()
+                if (q.isNotEmpty()) {
+                    searchAnissiaKeyword(q, episodeNum)
                 }
             }
+            .setNegativeButton("취소", null)
+            .show()
+    }
 
+    private fun searchAnissiaKeyword(query: String, episodeNum: String) {
+        setStatus("애니시아 '$query' 검색 중...")
+        scope.launch(Dispatchers.IO) {
+            val list = queryAnissiaAnimeList(query)
             withContext(Dispatchers.Main) {
-                if (foundAnimes.isEmpty()) {
-                    setStatus("애니시아 자동 매칭 실패 — 직접 검색창 열기")
-                    promptManualAnissiaSearch(keywords.firstOrNull { it.any { c -> c in '\uAC00'..'\uD7A3' } } ?: detectedTitle, episodeNum)
-                } else if (foundAnimes.size == 1) {
-                    loadAndShowAnissiaCaptions(foundAnimes[0], episodeNum)
+                if (list.isEmpty()) {
+                    setStatus("애니시아 검색 결과 없음: '$query'")
+                    Toast.makeText(this@MainActivity, "'$query' 검색 결과가 없습니다.", Toast.LENGTH_SHORT).show()
+                    promptManualAnissiaSearch(query, episodeNum)
+                } else if (list.size == 1) {
+                    loadAndShowAnissiaCaptions(list[0], episodeNum)
                 } else {
-                    val labels = foundAnimes.map { "${it.subject} (자막 ${it.captionCount}개)" }.toMutableList()
-                    labels.add("🔍 다른 한국어 제목으로 직접 검색...")
+                    val titles = list.map { "${it.subject} (자막 ${it.captionCount}개)" }.toTypedArray()
                     AlertDialog.Builder(this@MainActivity)
-                        .setTitle("애니시아 작품 선택 ($matchedKeyword)")
-                        .setItems(labels.toTypedArray()) { _, which ->
-                            if (which < foundAnimes.size) {
-                                loadAndShowAnissiaCaptions(foundAnimes[which], episodeNum)
-                            } else {
-                                promptManualAnissiaSearch(matchedKeyword, episodeNum)
-                            }
+                        .setTitle("작품 선택 ('$query')")
+                        .setItems(titles) { _, idx ->
+                            loadAndShowAnissiaCaptions(list[idx], episodeNum)
+                        }
+                        .setNeutralButton("다시 입력") { _, _ ->
+                            promptManualAnissiaSearch(query, episodeNum)
                         }
                         .setNegativeButton("취소", null)
                         .show()
                 }
             }
         }
-    }
-
-    private fun promptManualAnissiaSearch(prefill: String, episodeNum: String) {
-        val input = EditText(this).apply {
-            hint = "한국어 애니 제목 입력 (예: 장송의 프리렌)"
-            setText(prefill)
-            setSelection(text.length)
-            setPadding(48, 32, 48, 32)
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("애니시아(anissia.net) 한국어 자막 검색")
-            .setMessage("검색할 애니메이션의 한국어 제목을 입력하세요.")
-            .setView(input)
-            .setPositiveButton("검색") { _, _ ->
-                val q = input.text.toString().trim()
-                if (q.isNotEmpty()) {
-                    scope.launch(Dispatchers.IO) {
-                        val list = queryAnissiaAnimeList(q)
-                        withContext(Dispatchers.Main) {
-                            if (list.isEmpty()) {
-                                Toast.makeText(this@MainActivity, "'$q' 검색 결과가 없습니다.", Toast.LENGTH_SHORT).show()
-                            } else if (list.size == 1) {
-                                loadAndShowAnissiaCaptions(list[0], episodeNum)
-                            } else {
-                                val titles = list.map { "${it.subject} (자막 ${it.captionCount}개)" }.toTypedArray()
-                                AlertDialog.Builder(this@MainActivity)
-                                    .setTitle("작품 선택")
-                                    .setItems(titles) { _, idx ->
-                                        loadAndShowAnissiaCaptions(list[idx], episodeNum)
-                                    }
-                                    .setNegativeButton("취소", null)
-                                    .show()
-                            }
-                        }
-                    }
-                }
-            }
-            .setNegativeButton("취소", null)
-            .show()
     }
 
     private fun loadAndShowAnissiaCaptions(anime: AnissiaAnimeItem, targetEpisode: String) {
@@ -557,7 +495,7 @@ class MainActivity : AppCompatActivity() {
         val directUrl = convertToDirectDownloadIfPossible(rawUrl)
         val lower = directUrl.lowercase().substringBefore('?')
 
-        if (lower.endsWith(".smi") || lower.endsWith(".ass") || lower.endsWith(".srt") || directUrl.contains("drive.google.com/uc?export=download")) {
+        if (lower.endsWith(".smi") || lower.endsWith(".ass") || lower.endsWith(".srt") || lower.endsWith(".zip") || directUrl.contains("drive.google.com/uc?export=download")) {
             setStatus("애니시아 자막 즉시 다운로드 중 (${caption.name})...")
             scope.launch(Dispatchers.IO) {
                 try {
@@ -614,7 +552,7 @@ class MainActivity : AppCompatActivity() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val u = request?.url?.toString() ?: return false
                     val clean = u.lowercase().substringBefore('?')
-                    if (clean.endsWith(".smi") || clean.endsWith(".ass") || clean.endsWith(".srt")) {
+                    if (clean.endsWith(".smi") || clean.endsWith(".ass") || clean.endsWith(".srt") || clean.endsWith(".zip")) {
                         fetchAndApplyFromCreator(u, creatorName) {
                             dialogRef?.dismiss()
                         }
@@ -636,7 +574,7 @@ class MainActivity : AppCompatActivity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val guide = TextView(this@MainActivity).apply {
-                text = "아래 페이지에서 자막 파일(.smi / .ass / .srt) 다운로드 링크를 터치하면 자동으로 영상에 적용됩니다."
+                text = "다운로드 링크(.smi / .ass / .srt / .zip)를 터치하면 압축 해제 후 자동으로 영상에 적용됩니다."
                 setTextColor(Color.parseColor("#FFD54F"))
                 setBackgroundColor(Color.parseColor("#222222"))
                 setPadding(32, 20, 32, 20)
@@ -689,7 +627,7 @@ class MainActivity : AppCompatActivity() {
                     if (applySubtitleBytes(bytes, "애니시아($creatorName)")) {
                         onSuccess()
                     } else {
-                        Toast.makeText(this@MainActivity, "지원하지 않는 형식이거나 ZIP 압축 파일입니다. 압축을 푼 뒤 '파일 첨부'로 넣어주세요.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "자막 대사를 찾지 못했습니다. 파일을 확인해 주세요.", Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Exception) {
@@ -988,7 +926,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             tvNativeSubtitle.text = ""
             tvNativeSubtitle.visibility = View.GONE
-            tvLoadedSubInfo.text = "적용된 자막 없음 (.ass / .srt / .smi)"
+            tvLoadedSubInfo.text = "적용된 자막 없음 (.ass / .srt / .smi / .zip)"
             updateTranslateProgress(0, visible = false)
             updateSyncLabel()
             updateDetectedCountLabel()
