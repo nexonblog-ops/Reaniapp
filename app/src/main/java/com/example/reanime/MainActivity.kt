@@ -752,7 +752,8 @@ class MainActivity : AppCompatActivity() {
                 if (item.sourceUrlOrUri.startsWith("http")) {
                     fetchAndParseSubtitleUrl(item.sourceUrlOrUri, item.title)
                 } else {
-                    loadSubtitleFromUri(Uri.parse(item.sourceUrlOrUri), recordHistory = false)
+                    val parsedUri = Uri.parse(item.sourceUrlOrUri) ?: return@setItems
+                    loadSubtitleFromUri(parsedUri, recordHistory = false)
                 }
             }
             .setNegativeButton("닫기", null)
@@ -777,7 +778,7 @@ class MainActivity : AppCompatActivity() {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == PICK_SUBTITLE_REQUEST && resultCode == Activity.RESULT_OK) {
-            val uri: Uri? = data?.data ?: return
+            val uri: Uri = data?.data ?: return
             try {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: Exception) {
