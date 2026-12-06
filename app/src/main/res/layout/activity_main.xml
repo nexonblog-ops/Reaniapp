@@ -42,13 +42,13 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
-        android:layout_marginEnd="12dp"
-        android:layout_marginBottom="46dp">
+        android:layout_marginEnd="14dp"
+        android:layout_marginBottom="48dp">
 
         <Button
             android:id="@+id/btnToggleMenu"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
+            android:layout_width="46dp"
+            android:layout_height="46dp"
             android:backgroundTint="#CC1A1A1A"
             android:insetTop="0dp"
             android:insetBottom="0dp"
@@ -57,7 +57,7 @@
             android:padding="0dp"
             android:text="+"
             android:textColor="#FFFFFF"
-            android:textSize="18sp"
+            android:textSize="22sp"
             android:textStyle="bold" />
     </FrameLayout>
 
@@ -66,11 +66,12 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:background="#EE121212"
+        android:background="#F2121212"
         android:orientation="vertical"
         android:padding="14dp"
         android:visibility="gone">
 
+        <!-- 상단 상태 및 페이지 탭 / 닫기 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -83,6 +84,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="2"
                 android:text="준비 완료"
                 android:textColor="#FFD54F"
                 android:textSize="12.5sp"
@@ -93,212 +96,62 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="#333333"
-                android:paddingStart="10dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="10dp"
-                android:paddingBottom="4dp"
+                android:paddingStart="12dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="6dp"
                 android:text="닫기 ✕"
                 android:textColor="#FFFFFF"
-                android:textSize="12sp" />
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="#333333" />
-
-        <!-- 1. 자막 파일 업로드 & 애니시아 자막 & 최근 자막(최대 10개) -->
+        <!-- 페이지 전환 바 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingTop="10dp"
             android:paddingBottom="8dp">
 
-            <LinearLayout
+            <Button
+                android:id="@+id/btnTabSub"
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginEnd="4dp"
                 android:layout_weight="1"
-                android:orientation="vertical"
-                android:paddingEnd="4dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="1. 한국어 자막"
-                    android:textColor="#FFFFFF"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvLoadedSubInfo"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:text="적용된 자막 없음 (.ass / .srt / .smi / .zip)"
-                    android:textColor="#AAAAAA"
-                    android:textSize="10.5sp" />
-            </LinearLayout>
-
-            <Button
-                android:id="@+id/btnClearSub"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="3dp"
-                android:backgroundTint="#552222"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingStart="7dp"
-                android:paddingEnd="7dp"
-                android:text="끄기"
-                android:textColor="#FFAAAA"
-                android:textSize="11sp" />
-
-            <Button
-                android:id="@+id/btnRecentSubs"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="3dp"
-                android:backgroundTint="#4E342E"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingStart="7dp"
-                android:paddingEnd="7dp"
-                android:text="최근(0)"
-                android:textColor="#FFE082"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-
-            <Button
-                android:id="@+id/btnAnissiaSub"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="3dp"
-                android:backgroundTint="#00695C"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:text="애니시아"
-                android:textColor="#FFFFFF"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-
-            <Button
-                android:id="@+id/btnLoadAss"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:backgroundTint="#37474F"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:text="파일"
-                android:textColor="#FFFFFF"
-                android:textSize="11sp" />
-        </LinearLayout>
-
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="#333333" />
-
-        <!-- 2. AI 한국어 자동 번역 -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingTop="10dp"
-            android:paddingBottom="6dp">
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="2. AI 한국어 자동 번역"
-                    android:textColor="#FFFFFF"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvDetectedSubCount"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Reanime 자막 자동 감지 대기중"
-                    android:textColor="#999999"
-                    android:textSize="11sp" />
-            </LinearLayout>
-
-            <Button
-                android:id="@+id/btnApiKey"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:layout_marginEnd="6dp"
-                android:backgroundTint="#424242"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:text="API 키"
-                android:textColor="#FFFFFF"
-                android:textSize="11.5sp" />
-
-            <Button
-                android:id="@+id/btnAiTranslate"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
                 android:backgroundTint="#1565C0"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:text="AI 번역 시작"
+                android:text="자막"
                 android:textColor="#FFFFFF"
-                android:textSize="11.5sp"
+                android:textSize="12.5sp"
                 android:textStyle="bold" />
-        </LinearLayout>
 
-        <LinearLayout
-            android:id="@+id/layoutTranslateProgress"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingBottom="8dp"
-            android:visibility="gone">
-
-            <ProgressBar
-                android:id="@+id/pbTranslateProgress"
-                style="?android:attr/progressBarStyleHorizontal"
+            <Button
+                android:id="@+id/btnTabSync"
                 android:layout_width="0dp"
-                android:layout_height="8dp"
+                android:layout_height="38dp"
+                android:layout_marginEnd="4dp"
                 android:layout_weight="1"
-                android:max="100"
-                android:progress="0"
-                android:progressTint="#64B5F6" />
+                android:backgroundTint="#2A2A2A"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="싱크·화면"
+                android:textColor="#FFFFFF"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
 
-            <TextView
-                android:id="@+id/tvTranslatePercent"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:text="0%"
-                android:textColor="#64B5F6"
-                android:textSize="11.5sp"
+            <Button
+                android:id="@+id/btnTabApi"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:backgroundTint="#2A2A2A"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="API 키"
+                android:textColor="#FFFFFF"
+                android:textSize="12.5sp"
                 android:textStyle="bold" />
         </LinearLayout>
 
@@ -307,13 +160,164 @@
             android:layout_height="1dp"
             android:background="#333333" />
 
-        <!-- 3. 자막 싱크 조절 -->
+        <!-- ==================== 1페이지: 자막 (기존 1번 + 2번) ==================== -->
         <LinearLayout
+            android:id="@+id/pageSubtitles"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:paddingTop="8dp"
-            android:paddingBottom="6dp">
+            android:paddingTop="10dp"
+            android:visibility="visible">
+
+            <TextView
+                android:id="@+id/tvLoadedSubInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingBottom="8dp"
+                android:text="적용된 자막 없음 (.ass / .srt / .smi / .zip)"
+                android:textColor="#CCCCCC"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:paddingBottom="10dp">
+
+                <Button
+                    android:id="@+id/btnClearSub"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#552222"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="끄기"
+                    android:textColor="#FFAAAA"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnRecentSubs"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1.15"
+                    android:backgroundTint="#4E342E"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="최근(0)"
+                    android:textColor="#FFE082"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnAnissiaSub"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1.25"
+                    android:backgroundTint="#00695C"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="애니시아"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnLoadAss"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#37474F"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="파일"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="#333333" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="6dp">
+
+                <TextView
+                    android:id="@+id/tvDetectedSubCount"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Reanime 자막 자동 감지 대기중"
+                    android:textColor="#999999"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnAiTranslate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="42dp"
+                    android:backgroundTint="#1565C0"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="AI 번역 시작"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/layoutTranslateProgress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="2dp"
+                android:visibility="gone">
+
+                <ProgressBar
+                    android:id="@+id/pbTranslateProgress"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="0dp"
+                    android:layout_height="9dp"
+                    android:layout_weight="1"
+                    android:max="100"
+                    android:progress="0"
+                    android:progressTint="#64B5F6" />
+
+                <TextView
+                    android:id="@+id/tvTranslatePercent"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="0%"
+                    android:textColor="#64B5F6"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ==================== 2페이지: 싱크 및 화면 조절 (기존 3번 + 4번) ==================== -->
+        <LinearLayout
+            android:id="@+id/pageSyncAndStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingTop="10dp"
+            android:visibility="gone">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -326,7 +330,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="3. 자막 싱크 조절"
+                    android:text="싱크 조절"
                     android:textColor="#FFFFFF"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -337,18 +341,19 @@
                     android:layout_height="wrap_content"
                     android:text="싱크: 0.0s (터치 시 초기화)"
                     android:textColor="#FFD54F"
-                    android:textSize="11.5sp" />
+                    android:textSize="12sp" />
             </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:paddingBottom="10dp">
 
                 <Button
                     android:id="@+id/btnSyncMinus1"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
@@ -356,12 +361,13 @@
                     android:insetBottom="0dp"
                     android:text="-1.0s"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnSyncMinus01"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
@@ -369,12 +375,13 @@
                     android:insetBottom="0dp"
                     android:text="-0.1s"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnSyncPlus01"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
@@ -382,46 +389,41 @@
                     android:insetBottom="0dp"
                     android:text="+0.1s"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnSyncPlus1"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:text="+1.0s"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
             </LinearLayout>
-        </LinearLayout>
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="#333333" />
-
-        <!-- 4. 자막 크기 및 위치 조절 -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:paddingTop="8dp">
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="#333333" />
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
+                android:paddingTop="10dp"
                 android:paddingBottom="6dp">
 
                 <TextView
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="4. 자막 크기 · 위치"
+                    android:text="자막 크기 · 위치"
                     android:textColor="#FFFFFF"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -430,9 +432,9 @@
                     android:id="@+id/tvSubStyleInfo"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="크기: 26sp | 위치: +24dp (초기화)"
+                    android:text="크기: 20sp | 위치: +0dp (초기화)"
                     android:textColor="#81D4FA"
-                    android:textSize="11.5sp" />
+                    android:textSize="12sp" />
             </LinearLayout>
 
             <LinearLayout
@@ -443,7 +445,7 @@
                 <Button
                     android:id="@+id/btnFontMinus"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
@@ -451,12 +453,13 @@
                     android:insetBottom="0dp"
                     android:text="글씨 -"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnFontPlus"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
@@ -464,12 +467,13 @@
                     android:insetBottom="0dp"
                     android:text="글씨 +"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnPosUp"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_marginEnd="4dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
@@ -477,19 +481,73 @@
                     android:insetBottom="0dp"
                     android:text="위로 ▲"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnPosDown"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="42dp"
                     android:layout_weight="1"
                     android:backgroundTint="#2C2C2C"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:text="아래 ▼"
                     android:textColor="#FFFFFF"
-                    android:textSize="11.5sp" />
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ==================== 3페이지: API 키 & 페이지 새로고침 ==================== -->
+        <LinearLayout
+            android:id="@+id/pageApiSettings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingTop="12dp"
+            android:paddingBottom="4dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingBottom="10dp"
+                android:text="Gemini API 키는 기기에 1회 저장되며, 연결 오류 시 페이지 새로고침을 사용할 수 있습니다."
+                android:textColor="#CCCCCC"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnApiKey"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#424242"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="API 키 설정"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnReloadPage"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#2E7D32"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="페이지 새로고침"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
