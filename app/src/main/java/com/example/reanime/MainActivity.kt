@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
@@ -55,7 +57,9 @@ class MainActivity : AppCompatActivity() {
     private var rawAssContent: String = ""
     @Volatile private var activeCues: List<SubtitleCue> = emptyList()
     @Volatile private var latestVideoTimeSec: Double = -1.0
-    @Volatile private var lastTimeUpdatedMs: Long = 0L
+    // 축소화면에서 동영상 플레이어(iframe)의 화면 내 하단 좌표(CSS px) 및 높이
+    @Volatile private var playerBottomCssPx: Float = -1f
+    @Volatile private var playerHeightCssPx: Float = -1f
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -115,7 +119,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onVideoTime(timeSec: Double) {
             latestVideoTimeSec = timeSec
-            lastTimeUpdatedMs = System.currentTimeMillis()
+        }
+
+        @JavascriptInterface
+        fun onPlayerRect(bottomCssPx: Float, heightCssPx: Float) {
+            playerBottomCssPx = bottomCssPx
+            playerHeightCssPx = heightCssPx
         }
 
         @JavascriptInterface
@@ -295,8 +304,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 크로스 오리진 iframe 포함 모든 프레임 시작 시점에 주입:
-     * - 플레이어 컨테이너를 가리는 와일드카드 선택자 제거 (비디오 화면 정상 유지)
-     * - 오직 video.textTracks 및 자막 렌더링 전용 요소(::cue, .jw-captions 등)만 숨김
+     * 1) 비디오 currentTime 및 축소화면 플레이어 박스 좌표 보고
+     * 2) 한글/ASS/SRT 자막이 적용되면 Artplayer(.art-subtitle), Plyr, JWPlayer, HTML5 track 등 모든 기본 영자막 완벽 숨김
      */
     private fun registerUniversalIframeScript() {
         val universalJs = """
@@ -312,7 +321,10 @@ class MainActivity : AppCompatActivity() {
                                 video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; text-shadow: none !important; }
                                 video::-webkit-media-text-track-container { display: none !important; opacity: 0 !important; }
                                 video::-webkit-media-text-track-display { display: none !important; opacity: 0 !important; }
-                                .jw-captions, .jw-text-track-display, .vjs-text-track-display, .plyr__captions {
+                                .art-subtitle, .art-subtitle-line,
+                                .jw-captions, .jw-text-track-display,
+                                .vjs-text-track-display, .plyr__captions,
+                                .shaka-text-container, .dplayer-subtitle {
                                     display: none !important;
                                     opacity: 0 !important;
                                     visibility: hidden !important;
@@ -335,11 +347,19 @@ class MainActivity : AppCompatActivity() {
                 if (window === window.top) {
                     window.addEventListener('message', function(e) {
                         try {
-                            if (e.data && e.data.__reanimeTime !== undefined && window.AndroidBridge) {
+                            if (!e.data) return;
+                            if (e.data.__reanimeTime !== undefined && window.AndroidBridge) {
                                 window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
                             }
-                            if (e.data && e.data.__reanimeSubUrl && window.AndroidBridge) {
+                            if (e.data.__reanimeSubUrl && window.AndroidBridge) {
                                 window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
+                            }
+                            // 하위 iframe에서 재생 신호가 오면 즉시 자막 숨김 신호 반송
+                            if (e.data.__reanimeRequestHideState && window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
+                                window.__reanimeHideSub = true;
+                                if (e.source) {
+                                    e.source.postMessage({ __reanimeSetHideSub: true }, '*');
+                                }
                             }
                         } catch(err) {}
                     });
@@ -354,16 +374,41 @@ class MainActivity : AppCompatActivity() {
 
                 setInterval(function() {
                     try {
-                        let shouldHide = window.__reanimeHideSub;
-                        if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
-                            shouldHide = true;
-                            window.__reanimeHideSub = true;
-                            document.querySelectorAll('iframe').forEach(function(f) {
-                                try { f.contentWindow.postMessage({ __reanimeSetHideSub: true }, '*'); } catch(e) {}
-                            });
-                        }
-                        if (shouldHide) {
-                            applyHideSubtitlesInCurrentFrame();
+                        if (window === window.top) {
+                            // 축소화면일 때 플레이어 iframe 또는 video 박스의 실제 하단 좌표 측정
+                            let targetEl = null;
+                            const iframes = document.querySelectorAll('iframe');
+                            for (let i = 0; i < iframes.length; i++) {
+                                const r = iframes[i].getBoundingClientRect();
+                                if (r.width > 200 && r.height > 120) {
+                                    targetEl = iframes[i];
+                                    break;
+                                }
+                            }
+                            if (!targetEl) {
+                                const v = document.querySelector('video');
+                                if (v) targetEl = v;
+                            }
+                            if (targetEl && window.AndroidBridge) {
+                                const rect = targetEl.getBoundingClientRect();
+                                window.AndroidBridge.onPlayerRect(rect.bottom, rect.height);
+                            }
+
+                            if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
+                                window.__reanimeHideSub = true;
+                                applyHideSubtitlesInCurrentFrame();
+                                iframes.forEach(function(f) {
+                                    try { f.contentWindow.postMessage({ __reanimeSetHideSub: true }, '*'); } catch(e) {}
+                                });
+                            }
+                        } else {
+                            // iframe 내부에서는 최상위 창에 자막 적용 여부를 매번 질의
+                            if (window.top) {
+                                window.top.postMessage({ __reanimeRequestHideState: true }, '*');
+                            }
+                            if (window.__reanimeHideSub) {
+                                applyHideSubtitlesInCurrentFrame();
+                            }
                         }
 
                         const vids = document.querySelectorAll('video');
@@ -420,6 +465,37 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
+    private fun updateSubtitlePositionAndSize(isFullscreen: Boolean) {
+        val lp = tvNativeSubtitle.layoutParams as FrameLayout.LayoutParams
+        val density = resources.displayMetrics.density
+
+        if (isFullscreen) {
+            // 전체화면: 화면 하단 중앙에서 18dp 위, 20sp 크기
+            lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            lp.topMargin = 0
+            lp.bottomMargin = (18 * density).toInt()
+            tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+        } else {
+            // 축소화면: 측정된 동영상 플레이어 박스의 하단 안쪽에 배치, 14sp 크기
+            val scale = webView.scale.takeIf { it > 0f } ?: density
+            val playerBottomPx = (playerBottomCssPx * scale).toInt()
+            val insetPx = (12 * density).toInt()
+
+            if (playerBottomPx > (80 * density).toInt()) {
+                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                lp.bottomMargin = 0
+                // 자막 높이를 감안해 플레이어 하단 경계선 바로 위쪽에 배치
+                val textHeight = tvNativeSubtitle.height.takeIf { it > 0 } ?: (36 * density).toInt()
+                lp.topMargin = (playerBottomPx - textHeight - insetPx).coerceAtLeast(0)
+            } else {
+                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                lp.topMargin = (220 * density).toInt()
+            }
+            tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+        }
+        tvNativeSubtitle.layoutParams = lp
+    }
+
     private fun startNativeSubtitleRenderLoop() {
         scope.launch(Dispatchers.Main) {
             while (isActive) {
@@ -439,9 +515,10 @@ class MainActivity : AppCompatActivity() {
                             }
                             if (tvNativeSubtitle.visibility != View.VISIBLE) {
                                 tvNativeSubtitle.visibility = View.VISIBLE
-                                tvNativeSubtitle.bringToFront()
-                                findViewById<View>(R.id.controlOverlay).bringToFront()
                             }
+                            updateSubtitlePositionAndSize(customView != null)
+                            tvNativeSubtitle.bringToFront()
+                            findViewById<View>(R.id.controlOverlay).bringToFront()
                         } else if (tvNativeSubtitle.visibility != View.GONE) {
                             tvNativeSubtitle.visibility = View.GONE
                         }
