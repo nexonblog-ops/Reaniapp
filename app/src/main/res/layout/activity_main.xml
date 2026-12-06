@@ -16,25 +16,24 @@
         android:background="#000000"
         android:visibility="gone" />
 
-    <!-- 전체화면 비디오 위에도 항상 표시되는 안드로이드 네이티브 자막 레이어 -->
+    <!-- 검은 박스 없이 기존 영자막 위치(하단 18dp)에 선명한 외곽선으로 표시 -->
     <TextView
         android:id="@+id/tvNativeSubtitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginHorizontal="20dp"
-        android:layout_marginBottom="44dp"
-        android:background="#99000000"
+        android:layout_marginHorizontal="16dp"
+        android:layout_marginBottom="18dp"
         android:gravity="center"
-        android:lineSpacingExtra="4dp"
-        android:paddingHorizontal="14dp"
-        android:paddingVertical="6dp"
-        android:shadowColor="#000000"
-        android:shadowDx="2"
-        android:shadowDy="2"
-        android:shadowRadius="4"
+        android:lineSpacingExtra="2dp"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="2dp"
+        android:shadowColor="#FF000000"
+        android:shadowDx="0"
+        android:shadowDy="0"
+        android:shadowRadius="8"
         android:textColor="#FFFFFF"
-        android:textSize="19sp"
+        android:textSize="20sp"
         android:textStyle="bold"
         android:visibility="gone" />
 
