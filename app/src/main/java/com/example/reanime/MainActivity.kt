@@ -57,7 +57,6 @@ class MainActivity : AppCompatActivity() {
     private var rawAssContent: String = ""
     @Volatile private var activeCues: List<SubtitleCue> = emptyList()
     @Volatile private var latestVideoTimeSec: Double = -1.0
-    // 축소화면에서 동영상 플레이어(iframe)의 화면 내 하단 좌표(CSS px) 및 높이
     @Volatile private var playerBottomCssPx: Float = -1f
     @Volatile private var playerHeightCssPx: Float = -1f
 
@@ -225,6 +224,10 @@ class MainActivity : AppCompatActivity() {
                     synchronized(detectedSubtitleUrls) {
                         detectedSubtitleUrls.add(url)
                     }
+                    // 이미 커스텀(한국어/ASS/SRT) 자막이 적용된 상태라면 원본 자막 파일 로드를 빈 응답으로 차단
+                    if (activeCues.isNotEmpty()) {
+                        return WebResourceResponse("text/vtt", "UTF-8", ByteArrayInputStream("WEBVTT\n\n".toByteArray()))
+                    }
                 }
 
                 return super.shouldInterceptRequest(view, request)
@@ -303,35 +306,68 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 크로스 오리진 iframe 포함 모든 프레임 시작 시점에 주입:
-     * 1) 비디오 currentTime 및 축소화면 플레이어 박스 좌표 보고
-     * 2) 한글/ASS/SRT 자막이 적용되면 Artplayer(.art-subtitle), Plyr, JWPlayer, HTML5 track 등 모든 기본 영자막 완벽 숨김
+     * 크로스 오리진 iframe 포함 모든 프레임에 자동 주입:
+     * - HTML5 video.textTracks, Artplayer, JWPlayer, Plyr, SubtitlesOctopus(<canvas>), Shadow DOM 내 자막 모두 자동 숨김
+     * - 플레이어 자체 자막 토글 버튼이 켜져 있으면 자동으로 꺼줌
      */
     private fun registerUniversalIframeScript() {
         val universalJs = """
             (function() {
                 window.__reanimeHideSub = false;
+                window.__reanimeAutoClickedOff = false;
+
+                const hideCssText = `
+                    video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; text-shadow: none !important; }
+                    video::-webkit-media-text-track-container { display: none !important; opacity: 0 !important; }
+                    video::-webkit-media-text-track-display { display: none !important; opacity: 0 !important; }
+                    .art-subtitle, .art-subtitle-line,
+                    .jw-captions, .jw-text-track-display,
+                    .vjs-text-track-display, .plyr__captions,
+                    .shaka-text-container, .dplayer-subtitle,
+                    .libassjs-canvas-parent, .subtitles-octopus, canvas.libassjs-canvas {
+                        display: none !important;
+                        opacity: 0 !important;
+                        visibility: hidden !important;
+                    }
+                `;
+
+                function injectHideCssToRoot(root) {
+                    try {
+                        if (!root) return;
+                        if (!root.querySelector('#reanime-hide-orig-sub')) {
+                            const st = document.createElement('style');
+                            st.id = 'reanime-hide-orig-sub';
+                            st.textContent = hideCssText;
+                            (root.head || root).appendChild(st);
+                        }
+                        // Shadow DOM 내부까지 재귀 탐색해 자막 숨김 CSS 주입
+                        root.querySelectorAll('*').forEach(function(el) {
+                            if (el.shadowRoot) {
+                                injectHideCssToRoot(el.shadowRoot);
+                            }
+                        });
+                    } catch(e) {}
+                }
+
+                function autoTurnOffPlayerCaptionButton() {
+                    if (window.__reanimeAutoClickedOff) return;
+                    try {
+                        // Artplayer / Plyr / JWPlayer 활성화된 CC 버튼이 있으면 1회 자동 클릭해 끔
+                        const activeCcBtns = document.querySelectorAll(
+                            '.art-control-subtitle.art-state-show, .plyr__control[data-plyr="captions"][aria-pressed="true"], .jw-icon-cc[aria-checked="true"]'
+                        );
+                        if (activeCcBtns.length > 0) {
+                            activeCcBtns.forEach(function(btn) { btn.click(); });
+                            window.__reanimeAutoClickedOff = true;
+                        }
+                    } catch(e) {}
+                }
 
                 function applyHideSubtitlesInCurrentFrame() {
                     try {
-                        if (!document.getElementById('reanime-hide-orig-sub')) {
-                            const st = document.createElement('style');
-                            st.id = 'reanime-hide-orig-sub';
-                            st.innerHTML = `
-                                video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; text-shadow: none !important; }
-                                video::-webkit-media-text-track-container { display: none !important; opacity: 0 !important; }
-                                video::-webkit-media-text-track-display { display: none !important; opacity: 0 !important; }
-                                .art-subtitle, .art-subtitle-line,
-                                .jw-captions, .jw-text-track-display,
-                                .vjs-text-track-display, .plyr__captions,
-                                .shaka-text-container, .dplayer-subtitle {
-                                    display: none !important;
-                                    opacity: 0 !important;
-                                    visibility: hidden !important;
-                                }
-                            `;
-                            (document.head || document.documentElement).appendChild(st);
-                        }
+                        injectHideCssToRoot(document);
+                        autoTurnOffPlayerCaptionButton();
+
                         document.querySelectorAll('video').forEach(function(v) {
                             if (v.textTracks) {
                                 for (let i = 0; i < v.textTracks.length; i++) {
@@ -340,6 +376,16 @@ class MainActivity : AppCompatActivity() {
                                     }
                                 }
                             }
+                        });
+
+                        // 비디오 위에 올라간 투명 배경의 자막 전용 오버레이 요소 숨김 (컨트롤바 제외)
+                        document.querySelectorAll('[class*="subtitle"], [class*="caption"], [id*="subtitle"], [id*="caption"]').forEach(function(el) {
+                            const tag = el.tagName;
+                            if (tag === 'IFRAME' || tag === 'VIDEO' || tag === 'BUTTON' || tag === 'INPUT') return;
+                            // 플레이어 컨트롤 영역 내부 버튼/메뉴는 건드리지 않음
+                            if (el.closest('[class*="control"], [class*="setting"], [class*="menu"], [class*="bar"]')) return;
+                            el.style.setProperty('display', 'none', 'important');
+                            el.style.setProperty('opacity', '0', 'important');
                         });
                     } catch(e) {}
                 }
@@ -354,7 +400,6 @@ class MainActivity : AppCompatActivity() {
                             if (e.data.__reanimeSubUrl && window.AndroidBridge) {
                                 window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
                             }
-                            // 하위 iframe에서 재생 신호가 오면 즉시 자막 숨김 신호 반송
                             if (e.data.__reanimeRequestHideState && window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
                                 window.__reanimeHideSub = true;
                                 if (e.source) {
@@ -375,7 +420,6 @@ class MainActivity : AppCompatActivity() {
                 setInterval(function() {
                     try {
                         if (window === window.top) {
-                            // 축소화면일 때 플레이어 iframe 또는 video 박스의 실제 하단 좌표 측정
                             let targetEl = null;
                             const iframes = document.querySelectorAll('iframe');
                             for (let i = 0; i < iframes.length; i++) {
@@ -402,7 +446,6 @@ class MainActivity : AppCompatActivity() {
                                 });
                             }
                         } else {
-                            // iframe 내부에서는 최상위 창에 자막 적용 여부를 매번 질의
                             if (window.top) {
                                 window.top.postMessage({ __reanimeRequestHideState: true }, '*');
                             }
@@ -470,13 +513,11 @@ class MainActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
 
         if (isFullscreen) {
-            // 전체화면: 화면 하단 중앙에서 18dp 위, 20sp 크기
             lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             lp.topMargin = 0
             lp.bottomMargin = (18 * density).toInt()
             tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
         } else {
-            // 축소화면: 측정된 동영상 플레이어 박스의 하단 안쪽에 배치, 14sp 크기
             val scale = webView.scale.takeIf { it > 0f } ?: density
             val playerBottomPx = (playerBottomCssPx * scale).toInt()
             val insetPx = (12 * density).toInt()
@@ -484,7 +525,6 @@ class MainActivity : AppCompatActivity() {
             if (playerBottomPx > (80 * density).toInt()) {
                 lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 lp.bottomMargin = 0
-                // 자막 높이를 감안해 플레이어 하단 경계선 바로 위쪽에 배치
                 val textHeight = tvNativeSubtitle.height.takeIf { it > 0 } ?: (36 * density).toInt()
                 lp.topMargin = (playerBottomPx - textHeight - insetPx).coerceAtLeast(0)
             } else {
