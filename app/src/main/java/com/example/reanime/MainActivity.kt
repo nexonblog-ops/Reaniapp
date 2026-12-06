@@ -61,6 +61,9 @@ class MainActivity : AppCompatActivity() {
     )
     private val PREFS_NAME = "reanime_prefs"
     private val KEY_GEMINI_API = "gemini_api_key"
+    // [위치 A] 자막 크기·위치 프리퍼런스 키
+    private val KEY_SUB_FONT_SP = "subtitle_font_sp"
+    private val KEY_SUB_POS_DP = "subtitle_pos_dp"
 
     data class SubtitleCue(val startSec: Double, val endSec: Double, val text: String)
     data class AnissiaAnimeItem(val animeNo: Int, val subject: String, val originalSubject: String, val captionCount: Int)
@@ -73,6 +76,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLoadedSubInfo: TextView
     private lateinit var tvDetectedSubCount: TextView
     private lateinit var tvSyncOffset: TextView
+    // [위치 A] 크기·위치 안내 텍스트뷰
+    private lateinit var tvSubStyleInfo: TextView
     private lateinit var layoutTranslateProgress: LinearLayout
     private lateinit var pbTranslateProgress: ProgressBar
     private lateinit var tvTranslatePercent: TextView
@@ -96,6 +101,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var isSearchingTitle: Boolean = false
     private var lastLayoutFullscreenMode: Boolean? = null
     private var lastLayoutControlsState: Boolean? = null
+
+    // [위치 A] 현재 자막 크기(sp) 및 세로 위치 오프셋(dp, +면 위로 올림 / -면 아래로 내림)
+    private var subtitleFontSizeSp: Float = 26f
+    private var subtitlePosOffsetDp: Float = 24f
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
@@ -129,7 +138,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ZIP 시그니처(PK..) 확인 후 내부 자막 파일(.smi/.ass/.srt/.vtt) 자동 추출
+    private fun isTabletDevice(): Boolean {
+        return resources.configuration.smallestScreenWidthDp >= 600
+    }
+
+    private fun defaultFontSizeSp(): Float {
+        return if (isTabletDevice()) 26f else 20f
+    }
+
+    private fun defaultPosOffsetDp(): Float {
+        return if (isTabletDevice()) 24f else 0f
+    }
+
     private fun extractSubtitleFromZipIfNeeded(bytes: ByteArray): Pair<ByteArray, Boolean> {
         val isZip = bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
         if (!isZip) return Pair(bytes, false)
@@ -154,7 +174,6 @@ class MainActivity : AppCompatActivity() {
                         }
                         val extracted = out.toByteArray()
                         if (fallbackBytes == null) fallbackBytes = extracted
-                        // 다화(多話) ZIP일 경우 첫 번째 자막 또는 한국어/본편 우선
                         if (extracted.isNotEmpty()) {
                             return Pair(extracted, true)
                         }
@@ -305,7 +324,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {}
 
-            // 영문 제목을 기계번역하면 엉뚱한 한국어가 나오므로, 바로 수동/확인 검색창에 띄워 정확한 제목으로 찾게 함
             promptManualAnissiaSearch(detectedTitle, detectedEp)
         }
     }
@@ -965,12 +983,19 @@ class MainActivity : AppCompatActivity() {
         tvLoadedSubInfo = findViewById(R.id.tvLoadedSubInfo)
         tvDetectedSubCount = findViewById(R.id.tvDetectedSubCount)
         tvSyncOffset = findViewById(R.id.tvSyncOffset)
+        // [위치 B] tvSubStyleInfo 바인딩 및 저장된 크기·위치 불러오기
+        tvSubStyleInfo = findViewById(R.id.tvSubStyleInfo)
         layoutTranslateProgress = findViewById(R.id.layoutTranslateProgress)
         pbTranslateProgress = findViewById(R.id.pbTranslateProgress)
         tvTranslatePercent = findViewById(R.id.tvTranslatePercent)
         menuContainer = findViewById(R.id.menuContainer)
         controlOverlay = findViewById(R.id.controlOverlay)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        subtitleFontSizeSp = prefs.getFloat(KEY_SUB_FONT_SP, defaultFontSizeSp()).coerceIn(12f, 44f)
+        subtitlePosOffsetDp = prefs.getFloat(KEY_SUB_POS_DP, defaultPosOffsetDp()).coerceIn(-80f, 220f)
+        updateSubStyleLabel()
 
         tvNativeSubtitle.setShadowLayer(6f, 2f, 2f, Color.BLACK)
 
@@ -1038,6 +1063,40 @@ class MainActivity : AppCompatActivity() {
             syncOffsetSec = 0.0
             updateSyncLabel()
             setStatus("자막 싱크가 0.0초로 초기화되었습니다.")
+        }
+
+        // [위치 B] 자막 크기·위치 조절 버튼 및 초기화 리스너
+        findViewById<Button>(R.id.btnFontMinus).setOnClickListener {
+            subtitleFontSizeSp = (subtitleFontSizeSp - 2f).coerceAtLeast(12f)
+            saveSubStylePrefs()
+            updateSubStyleLabel()
+            updateSubtitlePositionInstant(customView != null)
+        }
+        findViewById<Button>(R.id.btnFontPlus).setOnClickListener {
+            subtitleFontSizeSp = (subtitleFontSizeSp + 2f).coerceAtMost(44f)
+            saveSubStylePrefs()
+            updateSubStyleLabel()
+            updateSubtitlePositionInstant(customView != null)
+        }
+        findViewById<Button>(R.id.btnPosUp).setOnClickListener {
+            subtitlePosOffsetDp = (subtitlePosOffsetDp + 10f).coerceAtMost(220f)
+            saveSubStylePrefs()
+            updateSubStyleLabel()
+            updateSubtitlePositionInstant(customView != null)
+        }
+        findViewById<Button>(R.id.btnPosDown).setOnClickListener {
+            subtitlePosOffsetDp = (subtitlePosOffsetDp - 10f).coerceAtLeast(-80f)
+            saveSubStylePrefs()
+            updateSubStyleLabel()
+            updateSubtitlePositionInstant(customView != null)
+        }
+        tvSubStyleInfo.setOnClickListener {
+            subtitleFontSizeSp = defaultFontSizeSp()
+            subtitlePosOffsetDp = defaultPosOffsetDp()
+            saveSubStylePrefs()
+            updateSubStyleLabel()
+            updateSubtitlePositionInstant(customView != null)
+            setStatus("자막 크기 및 위치가 기본값으로 초기화되었습니다.")
         }
 
         val cookieManager = CookieManager.getInstance()
@@ -1198,6 +1257,25 @@ class MainActivity : AppCompatActivity() {
     private fun updateSyncLabel() {
         val sign = if (syncOffsetSec > 0) "+" else ""
         tvSyncOffset.text = String.format(Locale.US, "싱크: %s%.1fs (터치 시 초기화)", sign, syncOffsetSec)
+    }
+
+    // [위치 C] 크기·위치 저장 및 라벨 갱신 헬퍼
+    private fun saveSubStylePrefs() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putFloat(KEY_SUB_FONT_SP, subtitleFontSizeSp)
+            .putFloat(KEY_SUB_POS_DP, subtitlePosOffsetDp)
+            .apply()
+    }
+
+    private fun updateSubStyleLabel() {
+        val sign = if (subtitlePosOffsetDp >= 0) "+" else ""
+        tvSubStyleInfo.text = String.format(
+            Locale.US,
+            "크기: %.0fsp | 위치: %s%.0fdp (초기화)",
+            subtitleFontSizeSp,
+            sign,
+            subtitlePosOffsetDp
+        )
     }
 
     private fun registerUniversalIframeScript() {
@@ -1575,44 +1653,41 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
+    // [위치 C] 자막 크기 및 세로 위치 반영 함수
     private fun updateSubtitlePositionInstant(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
         val controlsShown = isPlayerControlsVisible
+        val userOffsetPx = subtitlePosOffsetDp * density
 
-        if (lastLayoutFullscreenMode != isFullscreen || lastLayoutControlsState != controlsShown) {
-            lastLayoutFullscreenMode = isFullscreen
-            lastLayoutControlsState = controlsShown
-            val lp = tvNativeSubtitle.layoutParams as FrameLayout.LayoutParams
-            if (isFullscreen) {
-                lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                lp.topMargin = 0
-                lp.bottomMargin = if (controlsShown) (82 * density).toInt() else (18 * density).toInt()
-                tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                tvNativeSubtitle.translationY = 0f
-            } else {
-                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                lp.topMargin = 0
-                lp.bottomMargin = 0
-                tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            }
-            tvNativeSubtitle.layoutParams = lp
-        }
-
+        val lp = tvNativeSubtitle.layoutParams as FrameLayout.LayoutParams
         if (isFullscreen) {
+            val baseBottomMargin = if (controlsShown) (82f * density) else (24f * density)
+            lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            lp.topMargin = 0
+            lp.bottomMargin = (baseBottomMargin + userOffsetPx).toInt().coerceAtLeast((8f * density).toInt())
+            tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleFontSizeSp)
             tvNativeSubtitle.translationY = 0f
+            tvNativeSubtitle.layoutParams = lp
             return
         }
+
+        val nonFullSizeSp = (subtitleFontSizeSp * 0.72f).coerceAtLeast(13f)
+        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        lp.topMargin = 0
+        lp.bottomMargin = 0
+        tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, nonFullSizeSp)
+        tvNativeSubtitle.layoutParams = lp
 
         val scale = webView.scale.takeIf { it > 0f } ?: density
         val playerTopPx = playerTopCssPx * scale
         val playerBottomPx = playerBottomCssPx * scale
-        val insetPx = if (controlsShown) (62f * density) else (12f * density)
+        val insetPx = if (controlsShown) (62f * density) else (16f * density)
         val textHeight = if (tvNativeSubtitle.height > 0) tvNativeSubtitle.height.toFloat() else (36f * density)
 
         val targetY = if (playerBottomPx > 45f * density) {
-            playerBottomPx - textHeight - insetPx
+            playerBottomPx - textHeight - insetPx - userOffsetPx
         } else {
-            220f * density
+            (220f * density) - userOffsetPx
         }
 
         val minTopBound = (playerTopPx + 4f * density).coerceAtLeast(0f)
