@@ -5,7 +5,8 @@
 
     <application
         android:allowBackup="true"
-        android:label="ReAnime"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Re:ANIME"
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.NoActionBar"
         android:usesCleartextTraffic="true">
