@@ -17,7 +17,6 @@
         android:background="#000000"
         android:visibility="gone" />
 
-    <!-- [위치 1] 자막 TextView: 배경 투명(#00000000), 크기·위치는 MainActivity에서 동적 제어 -->
     <TextView
         android:id="@+id/tvNativeSubtitle"
         android:layout_width="wrap_content"
@@ -108,7 +107,7 @@
             android:layout_height="1dp"
             android:background="#333333" />
 
-        <!-- 1. 자막 파일 업로드 & 애니시아 자막 -->
+        <!-- 1. 자막 파일 업로드 & 애니시아 자막 & 최근 자막(최대 10개) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -121,12 +120,13 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:orientation="vertical">
+                android:orientation="vertical"
+                android:paddingEnd="4dp">
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="1. 한국어 자막 불러오기"
+                    android:text="1. 한국어 자막"
                     android:textColor="#FFFFFF"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -135,55 +135,73 @@
                     android:id="@+id/tvLoadedSubInfo"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="적용된 자막 없음 (.ass / .srt / .smi / .zip)"
                     android:textColor="#AAAAAA"
-                    android:textSize="11sp" />
+                    android:textSize="10.5sp" />
             </LinearLayout>
 
             <Button
                 android:id="@+id/btnClearSub"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:layout_marginEnd="4dp"
+                android:layout_height="34dp"
+                android:layout_marginEnd="3dp"
                 android:backgroundTint="#552222"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
+                android:paddingStart="7dp"
+                android:paddingEnd="7dp"
                 android:text="끄기"
                 android:textColor="#FFAAAA"
                 android:textSize="11sp" />
 
             <Button
+                android:id="@+id/btnRecentSubs"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="3dp"
+                android:backgroundTint="#4E342E"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingStart="7dp"
+                android:paddingEnd="7dp"
+                android:text="최근(0)"
+                android:textColor="#FFE082"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <Button
                 android:id="@+id/btnAnissiaSub"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:layout_marginEnd="4dp"
+                android:layout_height="34dp"
+                android:layout_marginEnd="3dp"
                 android:backgroundTint="#00695C"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingStart="9dp"
-                android:paddingEnd="9dp"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
                 android:text="애니시아"
                 android:textColor="#FFFFFF"
-                android:textSize="11.5sp"
+                android:textSize="11sp"
                 android:textStyle="bold" />
 
             <Button
                 android:id="@+id/btnLoadAss"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="34dp"
                 android:backgroundTint="#37474F"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingStart="9dp"
-                android:paddingEnd="9dp"
-                android:text="파일 첨부"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="파일"
                 android:textColor="#FFFFFF"
-                android:textSize="11.5sp" />
+                android:textSize="11sp" />
         </LinearLayout>
 
         <View
@@ -385,7 +403,7 @@
             android:layout_height="1dp"
             android:background="#333333" />
 
-        <!-- [위치 2] 4. 자막 크기 및 위치 조절 -->
+        <!-- 4. 자막 크기 및 위치 조절 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
