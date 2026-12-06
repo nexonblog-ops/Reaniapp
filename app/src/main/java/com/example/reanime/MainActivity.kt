@@ -13,6 +13,7 @@ import android.webkit.*
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +41,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var menuContainer: LinearLayout
+    private lateinit var btnToggleMenu: Button
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -82,16 +85,30 @@ class MainActivity : AppCompatActivity() {
 
         webView = findViewById(R.id.webView)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
+        menuContainer = findViewById(R.id.menuContainer)
+        btnToggleMenu = findViewById(R.id.btnToggleMenu)
+
+        btnToggleMenu.setOnClickListener {
+            if (menuContainer.visibility == View.VISIBLE) {
+                closeMenu()
+            } else {
+                menuContainer.visibility = View.VISIBLE
+                btnToggleMenu.text = "×"
+            }
+        }
 
         findViewById<Button>(R.id.btnApiKey).setOnClickListener {
+            closeMenu()
             showApiKeyDialog()
         }
 
         findViewById<Button>(R.id.btnLoadAss).setOnClickListener {
+            closeMenu()
             openAssLauncher.launch(arrayOf("*/*"))
         }
 
         findViewById<Button>(R.id.btnAiTranslate).setOnClickListener {
+            closeMenu()
             if (getSavedApiKey().isBlank()) {
                 Toast.makeText(this, "먼저 OpenAI API 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
                 showApiKeyDialog()
@@ -190,7 +207,9 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (customView != null) {
+                if (menuContainer.visibility == View.VISIBLE) {
+                    closeMenu()
+                } else if (customView != null) {
                     webView.webChromeClient?.onHideCustomView()
                 } else if (webView.canGoBack()) {
                     webView.goBack()
@@ -204,19 +223,25 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://reanime.cz/")
     }
 
+    private fun closeMenu() {
+        menuContainer.visibility = View.GONE
+        btnToggleMenu.text = "+"
+    }
+
     private fun getSavedApiKey(): String {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_OPENAI_API, "")?.trim() ?: ""
+        return prefs.getString(KEY_OPENAI_API, "")?.replace("\\s".toRegex(), "") ?: ""
     }
 
     private fun saveApiKey(key: String) {
+        val cleanedKey = key.replace("\\s".toRegex(), "")
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_OPENAI_API, key.trim()).apply()
+        prefs.edit().putString(KEY_OPENAI_API, cleanedKey).apply()
     }
 
     private fun showApiKeyDialog() {
         val input = EditText(this).apply {
-            hint = "sk-..."
+            hint = "sk-proj-... 또는 sk-..."
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             setText(getSavedApiKey())
             setSelection(text.length)
@@ -225,13 +250,13 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("OpenAI API 키 설정")
-            .setMessage("발급받은 OpenAI API 키(sk-...)를 입력하세요. 한 번 저장하면 자동 유지됩니다.")
+            .setMessage("공백 없이 OpenAI API 키 전체를 붙여넣으세요.\n(HTTP 401 오류 시 키 오타 또는 OpenAI 크레딧 잔액을 확인해 주세요)")
             .setView(input)
             .setPositiveButton("저장") { _, _ ->
-                val entered = input.text.toString().trim()
+                val entered = input.text.toString().replace("\\s".toRegex(), "")
                 saveApiKey(entered)
                 if (entered.isNotEmpty()) {
-                    Toast.makeText(this, "API 키가 저장되었습니다.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "API 키가 저장되었습니다. (${entered.take(7)}...)", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "API 키가 삭제되었습니다.", Toast.LENGTH_SHORT).show()
                 }
@@ -284,7 +309,7 @@ class MainActivity : AppCompatActivity() {
                 else -> {
                     Toast.makeText(
                         this,
-                        "영상 재생 후 자막 트랙이 감지되지 않았습니다. .ASS 파일을 첨부하거나 영상을 먼저 재생해 주세요.",
+                        "자막 트랙이 아직 감지되지 않았습니다. 영상을 먼저 재생하거나 .ASS 파일을 첨부해 주세요.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -293,7 +318,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadSubtitleAndTranslate(subUrl: String) {
-        Toast.makeText(this, "웹 자막 트랙 감지됨! 다운로드 후 AI 번역 시작...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "웹 자막 추출 완료! AI 번역 시작...", Toast.LENGTH_SHORT).show()
         scope.launch(Dispatchers.IO) {
             try {
                 val req = Request.Builder().url(subUrl).build()
@@ -438,7 +463,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        Toast.makeText(this, "OpenAI 자막 번역 시작... (실시간 반영)", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "한국어 자막 번역 중...", Toast.LENGTH_SHORT).show()
 
         scope.launch(Dispatchers.IO) {
             try {
@@ -456,26 +481,33 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                val systemPrompt = """
+                    You are a professional anime subtitle translator translating into natural Korean.
+                    Follow these strict rules:
+                    1. Faithful yet natural dialogue: Translate the original meaning accurately without excessive paraphrasing, using natural Korean conversational tone (구어체) fitting the character's context and relationship.
+                    2. East Asian Name Order: For Japanese or Korean character names written in Western order (Given Name + Family Name), convert them to Family Name + Given Name order (e.g., "Tanjiro Kamado" -> "카마도 탄지로", "Satoru Gojo" -> "고죠 사토루"). Preserve Japanese honorifics naturally when appropriate (e.g., -san -> ~씨, -kun -> ~군, -chan -> ~짱, senpai -> 선배).
+                    3. Formatting: Keep ASS tags such as {\i1} or \N intact.
+                    4. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
+                """.trimIndent()
+
                 val chunkSize = 40
                 for (startIdx in originalTexts.indices step chunkSize) {
                     val endIdx = minOf(startIdx + chunkSize, originalTexts.size)
                     val batch = originalTexts.subList(startIdx, endIdx)
 
-                    val prompt = buildString {
-                        appendLine("Translate the following anime subtitle lines into natural Korean.")
-                        appendLine("Keep ASS tags like {\\i1} or \\N intact. Return ONLY a JSON array of translated strings in the exact same order and count.")
-                        appendLine(JSONArray(batch).toString())
-                    }
-
                     val requestJson = JSONObject().apply {
                         put("model", OPENAI_MODEL)
                         put("messages", JSONArray().apply {
                             put(JSONObject().apply {
+                                put("role", "system")
+                                put("content", systemPrompt)
+                            })
+                            put(JSONObject().apply {
                                 put("role", "user")
-                                put("content", prompt)
+                                put("content", JSONArray(batch).toString())
                             })
                         })
-                        put("temperature", 0.3)
+                        put("temperature", 0.2)
                     }
 
                     val req = Request.Builder()
@@ -486,8 +518,16 @@ class MainActivity : AppCompatActivity() {
                         .build()
 
                     val responseStr = httpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}: ${resp.message}")
-                        resp.body?.string() ?: throw Exception("Empty response")
+                        val bodyText = resp.body?.string() ?: ""
+                        if (!resp.isSuccessful) {
+                            val apiErrMsg = try {
+                                JSONObject(bodyText).getJSONObject("error").getString("message")
+                            } catch (_: Exception) {
+                                resp.message
+                            }
+                            throw Exception("HTTP ${resp.code}: $apiErrMsg")
+                        }
+                        bodyText
                     }
 
                     val contentStr = JSONObject(responseStr)
@@ -519,7 +559,7 @@ class MainActivity : AppCompatActivity() {
 
                 rawAssContent = lines.joinToString("\n")
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "OpenAI 자막 번역 완료!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
