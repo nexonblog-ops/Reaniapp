@@ -2,6 +2,7 @@ package com.example.reanime
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -25,12 +26,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -69,7 +67,21 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_SUB_OFFSET_MS = "sub_offset_ms"
         private const val KEY_SUB_Y_OFFSET_DP = "sub_y_offset_dp"
         private const val KEY_AUTO_CLOSE_SEC = "auto_close_sec"
+        private const val KEY_RECENT_SUBS = "recent_subs_json"
     }
+
+    data class SubtitleCue(
+        val index: Int,
+        val startMs: Long,
+        val endMs: Long,
+        val originalText: String
+    )
+
+    data class RecentSubtitleItem(
+        val title: String,
+        val sourceUrlOrUri: String,
+        val cueCount: Int
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool()
@@ -82,8 +94,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlPanelCard: LinearLayout
 
     private lateinit var statusHeaderText: TextView
-    private lateinit var subStatusText: TextView
+    private lateinit var subSourceSummaryText: TextView
     private lateinit var subToggleBtn: TextView
+    private lateinit var recentBtn: TextView
     private lateinit var aiStatusText: TextView
     private lateinit var syncValueText: TextView
     private lateinit var sizePosValueText: TextView
@@ -98,6 +111,7 @@ class MainActivity : AppCompatActivity() {
     private var currentSubOffsetMs = 0
     private var currentSubYOffsetDp = 0
     private var currentAutoCloseSec = 5
+    private var systemBottomInsetPx = 0
 
     private var isPanelOpen = false
     private var currentPageIndex = 0
@@ -113,6 +127,7 @@ class MainActivity : AppCompatActivity() {
     private var lastVideoPlaying: Boolean = false
     private var lastPollWallMs: Long = 0L
 
+    private val recentSubtitles = mutableListOf<RecentSubtitleItem>()
     private val translatedCache = mutableMapOf<String, String>()
     private val retranslatedOnceKeys = mutableSetOf<String>()
     private val pendingBatchKeys = mutableSetOf<String>()
@@ -199,13 +214,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    data class SubtitleCue(
-        val index: Int,
-        val startMs: Long,
-        val endMs: Long,
-        val originalText: String
-    )
-
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -241,7 +249,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                bottomMargin = dp(96)
+                bottomMargin = dp(104)
                 leftMargin = dp(18)
                 rightMargin = dp(18)
             }
@@ -249,7 +257,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, currentSubFontSp)
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = createRoundRectBackground(Color.argb(184, 10, 12, 16), Color.TRANSPARENT, 10f)
+            background = createRoundRectBackground(Color.argb(188, 10, 12, 16), Color.TRANSPARENT, 10f)
             visibility = View.GONE
             elevation = dp(6).toFloat()
         }
@@ -269,7 +277,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
             background = createCircleBackground(Color.parseColor("#E0181A20"), Color.parseColor("#66FFFFFF"))
-            elevation = dp(12).toFloat()
+            elevation = dp(14).toFloat()
             setOnClickListener {
                 setPanelOpen(!isPanelOpen)
             }
@@ -285,10 +293,15 @@ class MainActivity : AppCompatActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
             val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            systemBottomInsetPx = sysBars.bottom
             (plusButton.layoutParams as FrameLayout.LayoutParams).apply {
                 bottomMargin = sysBars.bottom + dp(20)
                 rightMargin = sysBars.right + dp(16)
                 plusButton.layoutParams = this
+            }
+            (controlPanelCard.layoutParams as FrameLayout.LayoutParams).apply {
+                bottomMargin = sysBars.bottom + dp(90)
+                controlPanelCard.layoutParams = this
             }
             applySubtitlePosition(sysBars.bottom)
             insets
@@ -310,9 +323,33 @@ class MainActivity : AppCompatActivity() {
         currentSubOffsetMs = prefs.getInt(KEY_SUB_OFFSET_MS, 0).coerceIn(-30000, 30000)
         currentSubYOffsetDp = prefs.getInt(KEY_SUB_Y_OFFSET_DP, 0).coerceIn(-220, 40)
         currentAutoCloseSec = prefs.getInt(KEY_AUTO_CLOSE_SEC, 5).coerceIn(3, 10)
+
+        recentSubtitles.clear()
+        val recentRaw = prefs.getString(KEY_RECENT_SUBS, "[]") ?: "[]"
+        try {
+            val arr = JSONArray(recentRaw)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val title = item.optString("title", "")
+                val src = item.optString("src", "")
+                val count = item.optInt("count", 0)
+                if (title.isNotBlank() && src.isNotBlank()) {
+                    recentSubtitles.add(RecentSubtitleItem(title, src, count))
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun savePreferences() {
+        val arr = JSONArray()
+        for (item in recentSubtitles.take(10)) {
+            arr.put(JSONObject().apply {
+                put("title", item.title)
+                put("src", item.sourceUrlOrUri)
+                put("count", item.cueCount)
+            })
+        }
         prefs.edit()
             .putBoolean(KEY_SUB_ENABLED, currentSubEnabled)
             .putString(KEY_API_KEY, currentApiKey)
@@ -321,17 +358,25 @@ class MainActivity : AppCompatActivity() {
             .putInt(KEY_SUB_OFFSET_MS, currentSubOffsetMs)
             .putInt(KEY_SUB_Y_OFFSET_DP, currentSubYOffsetDp)
             .putInt(KEY_AUTO_CLOSE_SEC, currentAutoCloseSec)
+            .putString(KEY_RECENT_SUBS, arr.toString())
             .apply()
+    }
+
+    private fun recordRecentSubtitle(title: String, source: String, cueCount: Int) {
+        recentSubtitles.removeAll { it.sourceUrlOrUri == source }
+        recentSubtitles.add(0, RecentSubtitleItem(title, source, cueCount))
+        if (recentSubtitles.size > 10) {
+            recentSubtitles.subList(10, recentSubtitles.size).clear()
+        }
+        savePreferences()
+        updateSubtitleUiLabels()
     }
 
     private fun applySubtitlePosition(extraBottom: Int = 0) {
         if (!::subtitleOverlay.isInitialized) return
-        val sysBottom = extraBottom.takeIf { it > 0 }
-            ?: ViewCompat.getRootWindowInsets(rootContainer)
-                ?.getInsets(WindowInsetsCompat.Type.systemBars())?.bottom
-            ?: 0
+        val sysBottom = extraBottom.takeIf { it > 0 } ?: systemBottomInsetPx
         (subtitleOverlay.layoutParams as FrameLayout.LayoutParams).apply {
-            bottomMargin = (sysBottom + dp(96) - dp(currentSubYOffsetDp)).coerceAtLeast(dp(16))
+            bottomMargin = (sysBottom + dp(104) - dp(currentSubYOffsetDp)).coerceAtLeast(dp(16))
             subtitleOverlay.layoutParams = this
         }
         if (::sizePosValueText.isInitialized) {
@@ -343,29 +388,33 @@ class MainActivity : AppCompatActivity() {
     private fun updateSyncValueLabel() {
         if (!::syncValueText.isInitialized) return
         val sec = currentSubOffsetMs / 1000.0
-        val sign = if (sec >= 0) "+" else ""
-        syncValueText.text = "싱크: $sign${String.format("%.1f", sec)}s (터치 시 초기화)"
+        val sign = if (sec > 0.0) "+" else ""
+        val formatted = if (kotlin.math.abs(sec) < 0.05) "0.0" else String.format("%.1f", sec)
+        syncValueText.text = "싱크: $sign${formatted}s (터치 시 초기화)"
     }
 
     private fun updateSubtitleUiLabels() {
         if (::subToggleBtn.isInitialized) {
-            subToggleBtn.text = if (currentSubEnabled) "켜짐" else "끄기"
+            subToggleBtn.text = if (currentSubEnabled) "끄기" else "켜기"
             subToggleBtn.background = createRoundRectBackground(
-                if (currentSubEnabled) Color.parseColor("#1D4ED8") else Color.parseColor("#7F1D1D"),
+                if (currentSubEnabled) Color.parseColor("#8C2D2D") else Color.parseColor("#1D4ED8"),
                 Color.parseColor("#33FFFFFF"),
                 6f
             )
         }
-        if (::subStatusText.isInitialized) {
-            subStatusText.text = if (currentSubEnabled) {
+        if (::recentBtn.isInitialized) {
+            recentBtn.text = "최근(${recentSubtitles.size})"
+        }
+        if (::subSourceSummaryText.isInitialized) {
+            subSourceSummaryText.text = if (currentSubEnabled) {
                 currentSubtitleSourceLabel
             } else {
-                "자막 오버레이 꺼짐"
+                "자막 오버레이 꺼짐 (.ass / .srt / .smi / .zip)"
             }
         }
         if (::aiStatusText.isInitialized) {
             aiStatusText.text = if (currentApiKey.isNotBlank()) {
-                "Gemini API 연결됨 ($currentGeminiModel) · 자막 자동 번역 대기중"
+                "Gemini API 연결됨 ($currentGeminiModel)"
             } else {
                 "Reanime 자막 자동 감지 대기중"
             }
@@ -514,7 +563,7 @@ class MainActivity : AppCompatActivity() {
                 retranslatedOnceKeys.clear()
                 currentSubtitleSourceLabel = "새 페이지 이동 — 자막 초기화됨"
                 if (::statusHeaderText.isInitialized) {
-                    statusHeaderText.text = currentSubtitleSourceLabel
+                    statusHeaderText.text = "준비 완료"
                 }
                 hideSubtitleText()
                 updateSubtitleUiLabels()
@@ -573,17 +622,23 @@ class MainActivity : AppCompatActivity() {
         currentSubEnabled = true
         savePreferences()
         updateSubtitleUiLabels()
-        subStatusText.text = "애니시아 자막 확인 중..."
+        statusHeaderText.text = "애니시아 검색 중..."
+        subSourceSummaryText.text = "애니시아 자막(.ass/.srt/.smi/.zip) 탐색 중..."
 
         ioExecutor.execute {
             try {
-                var candidateSubUrl: String? = null
+                var pageTitle = ""
+                val candidateUrls = linkedSetOf<String>()
                 val latch = CountDownLatch(1)
+
                 mainHandler.post {
                     if (::webView.isInitialized) {
                         webView.evaluateJavascript(
                             """
                             (function() {
+                                var title = document.title || '';
+                                var h1 = document.querySelector('h1, h2, .anime-title, .title');
+                                if (h1 && h1.textContent) title = h1.textContent.trim() || title;
                                 var urls = [];
                                 var els = document.querySelectorAll('a[href], track[src], source[src], video[src]');
                                 for (var i = 0; i < els.length; i++) {
@@ -593,20 +648,19 @@ class MainActivity : AppCompatActivity() {
                                         urls.push(u);
                                     }
                                 }
-                                return JSON.stringify(urls);
+                                return JSON.stringify({ title: title, urls: urls });
                             })();
                             """.trimIndent()
                         ) { raw ->
                             try {
                                 val c = raw?.trim()?.removeSurrounding("\"")
                                     ?.replace("\\\"", "\"")?.replace("\\\\", "\\").orEmpty()
-                                val arr = JSONArray(c)
+                                val obj = JSONObject(c)
+                                pageTitle = obj.optString("title", "")
+                                val arr = obj.optJSONArray("urls") ?: JSONArray()
                                 for (k in 0 until arr.length()) {
                                     val u = arr.optString(k, "")
-                                    if (u.isNotBlank()) {
-                                        candidateSubUrl = resolveUrl(START_URL, u)
-                                        break
-                                    }
+                                    if (u.isNotBlank()) candidateUrls.add(resolveUrl(START_URL, u))
                                 }
                             } catch (_: Exception) {
                             } finally {
@@ -619,47 +673,90 @@ class MainActivity : AppCompatActivity() {
                 }
                 latch.await(3, TimeUnit.SECONDS)
 
-                if (!candidateSubUrl.isNullOrBlank() &&
-                    Regex(".*\\.(vtt|srt|ass|ssa|smi|zip)(\\?.*)?$", RegexOption.IGNORE_CASE).matches(candidateSubUrl!!)
-                ) {
-                    fetchAndParseSubtitleUrl(candidateSubUrl!!, "애니시아 자막 적용됨")
-                    return@execute
-                }
-
-                val html = httpGetText(candidateSubUrl ?: ANICIA_URL)
-                if (!html.isNullOrBlank()) {
-                    val absMatch = Regex(
-                        """https?://[^\s"'<>]+\.(?:ass|srt|vtt|smi|zip)(?:\?[^\s"'<>]*)?""",
-                        RegexOption.IGNORE_CASE
-                    ).find(html)?.value
-                    val relMatch = Regex(
-                        """["'](/[^"'<>]+\.(?:ass|srt|vtt|smi|zip)(?:\?[^"'<>]*)?)["']""",
-                        RegexOption.IGNORE_CASE
-                    ).find(html)?.groupValues?.getOrNull(1)?.let { resolveUrl(ANICIA_URL, it) }
-
-                    val target = absMatch ?: relMatch
-                    if (!target.isNullOrBlank()) {
-                        fetchAndParseSubtitleUrl(target, "애니시아 자막 불러옴")
+                for (u in candidateUrls) {
+                    if (Regex(".*\\.(vtt|srt|ass|ssa|smi|zip)(\\?.*)?$", RegexOption.IGNORE_CASE).matches(u)) {
+                        fetchAndParseSubtitleUrl(u, "애니시아 자막 적용됨")
                         return@execute
                     }
                 }
 
+                val searchBase = if (pageTitle.isNotBlank()) {
+                    "$ANICIA_URL?s=${URLEncoder.encode(pageTitle, "UTF-8")}"
+                } else {
+                    candidateUrls.firstOrNull() ?: ANICIA_URL
+                }
+
+                val html = httpGetText(searchBase) ?: httpGetText(ANICIA_URL)
+                if (!html.isNullOrBlank()) {
+                    val directSubRegex = Regex(
+                        """https?://[^\s"'<>]+\.(?:ass|srt|vtt|smi|zip)(?:\?[^\s"'<>]*)?|["'](/[^"'<>]+\.(?:ass|srt|vtt|smi|zip)(?:\?[^"'<>]*)?)["']""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val directMatch = directSubRegex.find(html)
+                    if (directMatch != null) {
+                        val rawUrl = directMatch.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+                            ?: directMatch.value
+                        val resolved = resolveUrl(ANICIA_URL, rawUrl)
+                        fetchAndParseSubtitleUrl(resolved, "애니시아 자막 적용됨")
+                        return@execute
+                    }
+
+                    val postLink = Regex("""href=["'](https?://anicia\.kr/[^"'#?]+|/[^"'#?]+)["']""", RegexOption.IGNORE_CASE)
+                        .findAll(html)
+                        .map { it.groupValues[1] }
+                        .firstOrNull { !it.contains("/wp-admin") && !it.contains("/tag/") && !it.contains("/category/") }
+                    if (!postLink.isNullOrBlank()) {
+                        val postHtml = httpGetText(resolveUrl(ANICIA_URL, postLink))
+                        if (!postHtml.isNullOrBlank()) {
+                            val subMatch = directSubRegex.find(postHtml)
+                            if (subMatch != null) {
+                                val rawUrl = subMatch.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+                                    ?: subMatch.value
+                                fetchAndParseSubtitleUrl(resolveUrl(ANICIA_URL, rawUrl), "애니시아 자막 적용됨")
+                                return@execute
+                            }
+                        }
+                    }
+                }
+
                 mainHandler.post {
-                    currentSubtitleSourceLabel = "애니시아 자막 없음 (AI 번역 또는 파일 첨부 사용)"
-                    subStatusText.text = currentSubtitleSourceLabel
+                    statusHeaderText.text = "자막 없음"
+                    currentSubtitleSourceLabel = "애니시아 자막 없음 ('파일' 또는 'AI 번역 시작' 사용)"
+                    updateSubtitleUiLabels()
                     Toast.makeText(
                         this@MainActivity,
-                        "애니시아 자막을 찾지 못했습니다. 'AI 번역 시작' 또는 '파일 첨부'를 이용하세요.",
+                        "애니시아에서 자막(.ass/.srt/.smi/.zip)을 찾지 못했습니다.",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
             } catch (_: Exception) {
                 mainHandler.post {
-                    currentSubtitleSourceLabel = "애니시아 연결 실패 — 파일 첨부 또는 AI 번역 가능"
-                    subStatusText.text = currentSubtitleSourceLabel
+                    statusHeaderText.text = "연결 오류"
+                    currentSubtitleSourceLabel = "애니시아 연결 실패 — '파일' 또는 'AI 번역 시작' 사용"
+                    updateSubtitleUiLabels()
                 }
             }
         }
+    }
+
+    private fun showRecentSubtitlesDialog() {
+        if (recentSubtitles.isEmpty()) {
+            Toast.makeText(this, "최근 불러온 자막이 없습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = recentSubtitles.map { "${it.title} (${it.cueCount}줄)" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("최근 자막")
+            .setItems(labels) { _, which ->
+                val item = recentSubtitles.getOrNull(which) ?: return@setItems
+                if (item.sourceUrlOrUri.startsWith("http")) {
+                    fetchAndParseSubtitleUrl(item.sourceUrlOrUri, item.title)
+                } else {
+                    loadSubtitleFromUri(Uri.parse(item.sourceUrlOrUri), recordHistory = false)
+                }
+            }
+            .setNegativeButton("닫기", null)
+            .show()
     }
 
     private fun startSubtitleFilePicker() {
@@ -680,31 +777,42 @@ class MainActivity : AppCompatActivity() {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == PICK_SUBTITLE_REQUEST && resultCode == Activity.RESULT_OK) {
-            val uri: Uri? = data?.data
-            if (uri != null) {
-                ioExecutor.execute {
-                    try {
-                        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@execute
-                        val fileName = uri.lastPathSegment.orEmpty().lowercase()
-                        val parsed = parseSubtitleBytes(bytes, fileName)
-                        mainHandler.post {
-                            if (parsed.isNotEmpty()) {
-                                currentCues = parsed
-                                currentSubEnabled = true
-                                currentSubtitleSourceLabel = "파일 자막 적용됨 (${parsed.size}줄)"
-                                savePreferences()
-                                updateSubtitleUiLabels()
-                                triggerTranslationIfNeeded(parsed)
-                                Toast.makeText(this, "자막 ${parsed.size}줄을 불러왔습니다.", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(this, "지원하지 않거나 비어 있는 자막 파일입니다.", Toast.LENGTH_SHORT).show()
-                            }
+            val uri: Uri? = data?.data ?: return
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            loadSubtitleFromUri(uri, recordHistory = true)
+        }
+    }
+
+    private fun loadSubtitleFromUri(uri: Uri, recordHistory: Boolean) {
+        ioExecutor.execute {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@execute
+                val rawName = uri.lastPathSegment.orEmpty().substringAfterLast('/').substringAfterLast(':')
+                val fileName = if (rawName.isNotBlank()) rawName else "자막파일"
+                val parsed = parseSubtitleBytes(bytes, fileName.lowercase())
+                mainHandler.post {
+                    if (parsed.isNotEmpty()) {
+                        currentCues = parsed
+                        currentSubEnabled = true
+                        currentSubtitleSourceLabel = "$fileName (${parsed.size}줄)"
+                        statusHeaderText.text = "자막 적용됨"
+                        savePreferences()
+                        updateSubtitleUiLabels()
+                        if (recordHistory) {
+                            recordRecentSubtitle(fileName, uri.toString(), parsed.size)
                         }
-                    } catch (_: Exception) {
-                        mainHandler.post {
-                            Toast.makeText(this, "자막 파일을 읽지 못했습니다.", Toast.LENGTH_SHORT).show()
-                        }
+                        triggerTranslationIfNeeded(parsed)
+                        Toast.makeText(this, "$fileName (${parsed.size}줄) 적용 완료", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "지원하지 않거나 비어 있는 자막 파일입니다.", Toast.LENGTH_SHORT).show()
                     }
+                }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    Toast.makeText(this, "자막 파일을 읽지 못했습니다.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -717,12 +825,15 @@ class MainActivity : AppCompatActivity() {
                 val parsed = parseSubtitleBytes(bytes, trackUrl.lowercase())
                 if (parsed.isEmpty()) return@execute
 
+                val fileName = trackUrl.substringBefore('?').substringAfterLast('/').ifBlank { sourceLabel }
                 mainHandler.post {
                     currentCues = parsed
                     currentSubEnabled = true
-                    currentSubtitleSourceLabel = "$sourceLabel (${parsed.size}줄)"
+                    currentSubtitleSourceLabel = "$fileName (${parsed.size}줄)"
+                    statusHeaderText.text = "자막 적용됨"
                     savePreferences()
                     updateSubtitleUiLabels()
+                    recordRecentSubtitle(fileName, trackUrl, parsed.size)
                     triggerTranslationIfNeeded(parsed)
                 }
             } catch (_: Exception) {
@@ -743,17 +854,34 @@ class MainActivity : AppCompatActivity() {
 
     private fun parseSubtitleBytes(bytes: ByteArray, hintName: String): List<SubtitleCue> {
         if (hintName.endsWith(".zip") || (bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte())) {
+            val entries = mutableListOf<Pair<String, ByteArray>>()
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    val name = entry.name.lowercase()
-                    if (!entry.isDirectory && (name.endsWith(".ass") || name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".smi"))) {
-                        val txt = decodeBytesSmart(zis.readBytes())
-                        val cues = normalizeAndSortCues(parseSubtitleText(txt, name))
-                        if (cues.isNotEmpty()) return cues
+                    if (!entry.isDirectory) {
+                        val name = entry.name.lowercase()
+                        if (name.endsWith(".ass") || name.endsWith(".ssa") || name.endsWith(".srt") ||
+                            name.endsWith(".vtt") || name.endsWith(".smi")
+                        ) {
+                            entries.add(name to zis.readBytes())
+                        }
                     }
                     entry = zis.nextEntry
                 }
+            }
+            entries.sortBy { (name, _) ->
+                when {
+                    name.contains("kor") || name.contains("ko") || name.contains("한글") || name.contains("한국") -> 0
+                    name.endsWith(".ass") || name.endsWith(".ssa") -> 1
+                    name.endsWith(".srt") -> 2
+                    name.endsWith(".smi") -> 3
+                    else -> 4
+                }
+            }
+            for ((name, data) in entries) {
+                val txt = decodeBytesSmart(data)
+                val cues = normalizeAndSortCues(parseSubtitleText(txt, name))
+                if (cues.isNotEmpty()) return cues
             }
             return emptyList()
         }
@@ -1110,12 +1238,12 @@ class MainActivity : AppCompatActivity() {
             ).apply {
                 leftMargin = dp(8)
                 rightMargin = dp(8)
-                bottomMargin = dp(96)
+                bottomMargin = dp(90)
             }
             background = createRoundRectBackground(
-                Color.parseColor("#F2111318"),
-                Color.parseColor("#33FFFFFF"),
-                14f
+                Color.parseColor("#F5101216"),
+                Color.parseColor("#28FFFFFF"),
+                12f
             )
             setPadding(dp(12), dp(10), dp(12), dp(12))
             visibility = View.GONE
@@ -1133,18 +1261,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         statusHeaderText = TextView(this).apply {
-            text = currentSubtitleSourceLabel
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            text = "준비 완료"
+            setTextColor(Color.parseColor("#60A5FA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val closeBtn = TextView(this).apply {
             text = "닫기 ✕"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = createRoundRectBackground(Color.parseColor("#26FFFFFF"), Color.parseColor("#33FFFFFF"), 6f)
+            background = createRoundRectBackground(Color.parseColor("#24FFFFFF"), Color.parseColor("#33FFFFFF"), 6f)
             setOnClickListener { setPanelOpen(false) }
         }
 
@@ -1152,15 +1280,15 @@ class MainActivity : AppCompatActivity() {
         headerRow.addView(closeBtn)
         controlPanelCard.addView(headerRow)
 
-        val tabTitles = listOf("1. 자막", "2. 싱크", "3. API")
+        val tabTitles = listOf("자막", "싱크·화면", "API 키")
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(8)
+                topMargin = dp(10)
+                bottomMargin = dp(10)
             }
         }
 
@@ -1171,7 +1299,7 @@ class MainActivity : AppCompatActivity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setPadding(dp(6), dp(8), dp(6), dp(8))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (i > 0) leftMargin = dp(6)
+                    if (i > 0) leftMargin = dp(8)
                 }
                 setOnClickListener {
                     selectPanelPage(i)
@@ -1183,13 +1311,6 @@ class MainActivity : AppCompatActivity() {
         }
         controlPanelCard.addView(tabBar)
 
-        val bodyScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(230)
-            )
-        }
-
         val bodyHost = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1198,15 +1319,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         pageContainers[0] = buildPage1Subtitle()
-        pageContainers[1] = buildPage2Sync()
-        pageContainers[2] = buildPage3Api()
+        pageContainers[1] = buildPage2SyncScreen()
+        pageContainers[2] = buildPage3ApiKey()
 
         for (i in 0..2) {
             pageContainers[i]?.let { bodyHost.addView(it) }
         }
 
-        bodyScroll.addView(bodyHost)
-        controlPanelCard.addView(bodyScroll)
+        controlPanelCard.addView(bodyHost)
 
         selectPanelPage(0)
         updateSubtitleUiLabels()
@@ -1216,27 +1336,32 @@ class MainActivity : AppCompatActivity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
 
-            val sec1Header = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+            subSourceSummaryText = TextView(context).apply {
+                text = currentSubtitleSourceLabel
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 )
             }
+            addView(subSourceSummaryText)
 
-            val sec1Title = TextView(context).apply {
-                text = "1. 한국어 자막 불러오기"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            val actionRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
             }
 
             subToggleBtn = TextView(context).apply {
                 text = "끄기"
+                gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
                     currentSubEnabled = !currentSubEnabled
                     savePreferences()
@@ -1250,16 +1375,32 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val aniciaBtn = TextView(context).apply {
-                text = "애니시아"
+            recentBtn = TextView(context).apply {
+                text = "최근(0)"
+                gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                background = createRoundRectBackground(Color.parseColor("#1E3A8A"), Color.parseColor("#33FFFFFF"), 6f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { leftMargin = dp(6) }
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                background = createRoundRectBackground(Color.parseColor("#2A2422"), Color.parseColor("#33FFFFFF"), 6f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(8)
+                }
+                setOnClickListener {
+                    showRecentSubtitlesDialog()
+                    resetAutoCloseTimer()
+                }
+            }
+
+            val aniciaBtn = TextView(context).apply {
+                text = "애니시아"
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                background = createRoundRectBackground(Color.parseColor("#0F766E"), Color.parseColor("#33FFFFFF"), 6f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(8)
+                }
                 setOnClickListener {
                     loadSubtitleFromAnicia()
                     resetAutoCloseTimer()
@@ -1267,91 +1408,55 @@ class MainActivity : AppCompatActivity() {
             }
 
             val fileBtn = TextView(context).apply {
-                text = "파일 첨부"
+                text = "파일"
+                gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setPadding(dp(4), dp(8), dp(4), dp(8))
                 background = createRoundRectBackground(Color.parseColor("#26FFFFFF"), Color.parseColor("#33FFFFFF"), 6f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { leftMargin = dp(6) }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(8)
+                }
                 setOnClickListener {
                     startSubtitleFilePicker()
                     resetAutoCloseTimer()
                 }
             }
 
-            sec1Header.addView(sec1Title)
-            sec1Header.addView(subToggleBtn)
-            sec1Header.addView(aniciaBtn)
-            sec1Header.addView(fileBtn)
-            addView(sec1Header)
+            actionRow.addView(subToggleBtn)
+            actionRow.addView(recentBtn)
+            actionRow.addView(aniciaBtn)
+            actionRow.addView(fileBtn)
+            addView(actionRow)
 
-            subStatusText = TextView(context).apply {
-                text = currentSubtitleSourceLabel
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(6) }
-            }
-            addView(subStatusText)
-
-            val divider = View(context).apply {
-                setBackgroundColor(Color.parseColor("#22FFFFFF"))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(1)
-                ).apply { topMargin = dp(12); bottomMargin = dp(12) }
-            }
-            addView(divider)
-
-            val sec2Header = LinearLayout(context).apply {
+            val bottomRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                )
+                ).apply { topMargin = dp(12) }
             }
 
-            val sec2Title = TextView(context).apply {
-                text = "2. AI 한국어 자동 번역"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            aiStatusText = TextView(context).apply {
+                text = "Reanime 자막 자동 감지 대기중"
+                setTextColor(Color.parseColor("#94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val apiTabShortcutBtn = TextView(context).apply {
-                text = "API 키"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                background = createRoundRectBackground(Color.parseColor("#26FFFFFF"), Color.parseColor("#33FFFFFF"), 6f)
-                setOnClickListener {
-                    selectPanelPage(2)
-                    resetAutoCloseTimer()
-                }
             }
 
             val aiStartBtn = TextView(context).apply {
                 text = "AI 번역 시작"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
                 background = createRoundRectBackground(Color.parseColor("#2563EB"), Color.parseColor("#33FFFFFF"), 6f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { leftMargin = dp(6) }
                 setOnClickListener {
                     currentSubEnabled = true
                     savePreferences()
                     updateSubtitleUiLabels()
                     if (currentApiKey.isBlank()) {
-                        Toast.makeText(context, "3. API 탭에서 Gemini API 키를 먼저 입력하세요.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "API 키 탭에서 Gemini API 키를 먼저 입력하세요.", Toast.LENGTH_SHORT).show()
                         selectPanelPage(2)
                     } else if (currentCues.isEmpty()) {
                         Toast.makeText(context, "자막을 불러온 뒤 AI 번역을 시작합니다.", Toast.LENGTH_SHORT).show()
@@ -1367,29 +1472,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            sec2Header.addView(sec2Title)
-            sec2Header.addView(apiTabShortcutBtn)
-            sec2Header.addView(aiStartBtn)
-            addView(sec2Header)
-
-            aiStatusText = TextView(context).apply {
-                text = "Reanime 자막 자동 감지 대기중"
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(6) }
-            }
-            addView(aiStatusText)
+            bottomRow.addView(aiStatusText)
+            bottomRow.addView(aiStartBtn)
+            addView(bottomRow)
         }
     }
 
-    private fun buildPage2Sync(): View {
+    private fun buildPage2SyncScreen(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
 
-            val sec3Header = LinearLayout(context).apply {
+            val syncHeader = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -1398,16 +1491,16 @@ class MainActivity : AppCompatActivity() {
                 )
             }
 
-            val sec3Title = TextView(context).apply {
-                text = "3. 자막 싱크 조절"
+            val syncTitle = TextView(context).apply {
+                text = "싱크 조절"
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
             syncValueText = TextView(context).apply {
                 text = "싱크: 0.0s (터치 시 초기화)"
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor("#60A5FA"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 setOnClickListener {
                     currentSubOffsetMs = 0
@@ -1418,9 +1511,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            sec3Header.addView(sec3Title)
-            sec3Header.addView(syncValueText)
-            addView(sec3Header)
+            syncHeader.addView(syncTitle)
+            syncHeader.addView(syncValueText)
+            addView(syncHeader)
 
             val syncRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1437,9 +1530,9 @@ class MainActivity : AppCompatActivity() {
                     setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(4), dp(8), dp(4), dp(8))
-                    background = createRoundRectBackground(Color.parseColor("#26FFFFFF"), Color.parseColor("#33FFFFFF"), 6f)
+                    background = createRoundRectBackground(Color.parseColor("#24272E"), Color.parseColor("#33FFFFFF"), 6f)
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (deltaMs != -1000) leftMargin = dp(6)
+                        if (deltaMs != -1000) leftMargin = dp(8)
                     }
                     setOnClickListener {
                         currentSubOffsetMs = (currentSubOffsetMs + deltaMs).coerceIn(-30000, 30000)
@@ -1457,34 +1550,25 @@ class MainActivity : AppCompatActivity() {
             syncRow.addView(makeSyncBtn("+1.0S", 1000))
             addView(syncRow)
 
-            val divider = View(context).apply {
-                setBackgroundColor(Color.parseColor("#22FFFFFF"))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(1)
-                ).apply { topMargin = dp(12); bottomMargin = dp(12) }
-            }
-            addView(divider)
-
-            val sec4Header = LinearLayout(context).apply {
+            val styleHeader = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                )
+                ).apply { topMargin = dp(12) }
             }
 
-            val sec4Title = TextView(context).apply {
-                text = "4. 자막 크기·위치"
+            val styleTitle = TextView(context).apply {
+                text = "자막 크기 · 위치"
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
             sizePosValueText = TextView(context).apply {
                 text = "크기: 20sp | 위치: +0dp (초기화)"
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor("#60A5FA"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 setOnClickListener {
                     currentSubFontSp = 20f
@@ -1496,9 +1580,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            sec4Header.addView(sec4Title)
-            sec4Header.addView(sizePosValueText)
-            addView(sec4Header)
+            styleHeader.addView(styleTitle)
+            styleHeader.addView(sizePosValueText)
+            addView(styleHeader)
 
             val posRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1515,9 +1599,9 @@ class MainActivity : AppCompatActivity() {
                     setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(4), dp(8), dp(4), dp(8))
-                    background = createRoundRectBackground(Color.parseColor("#26FFFFFF"), Color.parseColor("#33FFFFFF"), 6f)
+                    background = createRoundRectBackground(Color.parseColor("#24272E"), Color.parseColor("#33FFFFFF"), 6f)
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (label != "글씨 -") leftMargin = dp(6)
+                        if (label != "글씨 -") leftMargin = dp(8)
                     }
                     setOnClickListener {
                         action()
@@ -1555,94 +1639,107 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildPage3Api(): View {
+    private fun buildPage3ApiKey(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
 
-            val apiTitle = TextView(context).apply {
-                text = "Gemini API 키 설정"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            }
-            addView(apiTitle)
-
-            val keyInput = EditText(context).apply {
-                hint = "AIza..."
-                setText(currentApiKey)
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#88FFFFFF"))
-                setBackgroundColor(Color.parseColor("#26FFFFFF"))
-                setPadding(dp(10), dp(8), dp(10), dp(8))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-            }
-            addView(keyInput)
-
-            val modelLabel = TextView(context).apply {
-                text = "모델: $currentGeminiModel"
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(6) }
-            }
-            addView(modelLabel)
-
-            val saveBtn = Button(context).apply {
-                text = "API 키 저장"
-                textSize = 12f
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(40)
-                ).apply { topMargin = dp(8) }
-                setOnClickListener {
-                    currentApiKey = keyInput.text?.toString()?.trim().orEmpty()
-                    savePreferences()
-                    updateSubtitleUiLabels()
-                    Toast.makeText(context, "API 키가 저장되었습니다.", Toast.LENGTH_SHORT).show()
-                    if (currentApiKey.isNotBlank() && currentCues.isNotEmpty()) {
-                        triggerTranslationIfNeeded(currentCues)
-                    }
-                    resetAutoCloseTimer()
-                }
-            }
-            addView(saveBtn)
-
-            val autoCloseLabel = TextView(context).apply {
-                text = "메뉴 자동 닫기: ${currentAutoCloseSec}초"
+            val infoText = TextView(context).apply {
+                text = "Gemini API 키는 기기에 1회 저장되며, 연결 오류 시 페이지 새로고침을 사용할 수 있습니다."
                 setTextColor(Color.parseColor("#CBD5E1"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(12) }
+                )
             }
-            addView(autoCloseLabel)
+            addView(infoText)
 
-            val autoCloseSeek = SeekBar(context).apply {
-                max = 7
-                progress = (currentAutoCloseSec - 3).coerceIn(0, 7)
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(4) }
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        currentAutoCloseSec = 3 + progress
-                        autoCloseLabel.text = "메뉴 자동 닫기: ${currentAutoCloseSec}초"
-                        savePreferences()
-                        resetAutoCloseTimer()
-                    }
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                })
+                ).apply { topMargin = dp(12) }
             }
-            addView(autoCloseSeek)
+
+            val apiSetBtn = TextView(context).apply {
+                text = "API 키 설정"
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                background = createRoundRectBackground(Color.parseColor("#2B2F36"), Color.parseColor("#33FFFFFF"), 6f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    showApiKeyDialog()
+                    resetAutoCloseTimer()
+                }
+            }
+
+            val reloadBtn = TextView(context).apply {
+                text = "페이지 새로고침"
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                background = createRoundRectBackground(Color.parseColor("#2E7D32"), Color.parseColor("#33FFFFFF"), 6f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(10)
+                }
+                setOnClickListener {
+                    if (::webView.isInitialized) {
+                        webView.reload()
+                        statusHeaderText.text = "새로고침 중..."
+                        Toast.makeText(context, "페이지를 새로고침합니다.", Toast.LENGTH_SHORT).show()
+                    }
+                    resetAutoCloseTimer()
+                }
+            }
+
+            btnRow.addView(apiSetBtn)
+            btnRow.addView(reloadBtn)
+            addView(btnRow)
         }
+    }
+
+    private fun showApiKeyDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(6))
+        }
+        val keyEdit = EditText(this).apply {
+            hint = "Gemini API 키 (AIza...)"
+            setText(currentApiKey)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        val modelEdit = EditText(this).apply {
+            hint = "모델명 (예: gemini-2.5-flash)"
+            setText(currentGeminiModel)
+            inputType = InputType.TYPE_CLASS_TEXT
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        container.addView(keyEdit)
+        container.addView(modelEdit)
+
+        AlertDialog.Builder(this)
+            .setTitle("Gemini API 키 설정")
+            .setView(container)
+            .setPositiveButton("저장") { _, _ ->
+                currentApiKey = keyEdit.text?.toString()?.trim().orEmpty()
+                val modelVal = modelEdit.text?.toString()?.trim().orEmpty()
+                currentGeminiModel = if (modelVal.isNotBlank()) modelVal else DEFAULT_GEMINI_MODEL
+                savePreferences()
+                updateSubtitleUiLabels()
+                Toast.makeText(this, "API 설정이 저장되었습니다.", Toast.LENGTH_SHORT).show()
+                if (currentApiKey.isNotBlank() && currentCues.isNotEmpty()) {
+                    triggerTranslationIfNeeded(currentCues)
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun selectPanelPage(index: Int) {
@@ -1651,11 +1748,11 @@ class MainActivity : AppCompatActivity() {
             pageContainers[i]?.visibility = if (i == currentPageIndex) View.VISIBLE else View.GONE
             tabButtons[i]?.apply {
                 if (i == currentPageIndex) {
-                    setTextColor(Color.BLACK)
-                    background = createRoundRectBackground(Color.WHITE, Color.TRANSPARENT, 8f)
+                    setTextColor(Color.WHITE)
+                    background = createRoundRectBackground(Color.parseColor("#2563EB"), Color.TRANSPARENT, 6f)
                 } else {
                     setTextColor(Color.parseColor("#CBD5E1"))
-                    background = createRoundRectBackground(Color.parseColor("#1FFFFFFF"), Color.TRANSPARENT, 8f)
+                    background = createRoundRectBackground(Color.parseColor("#22252B"), Color.parseColor("#22FFFFFF"), 6f)
                 }
             }
         }
