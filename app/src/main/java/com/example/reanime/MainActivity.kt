@@ -2,12 +2,18 @@ package com.example.reanime
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.text.Html
 import android.text.InputType
 import android.util.TypedValue
@@ -20,12 +26,14 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -51,6 +59,9 @@ import kotlin.math.roundToLong
 
 class MainActivity : AppCompatActivity() {
 
+    private val UPDATE_JSON_URL =
+        "https://raw.githubusercontent.com/nexonblog-ops/Reaniapp/main/version.json"
+
     private val TRANSLATE_MODELS = listOf(
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
@@ -65,6 +76,7 @@ class MainActivity : AppCompatActivity() {
     private val KEY_GEMINI_API = "gemini_api_key"
     private val KEY_SUB_FONT_SP = "subtitle_font_sp"
     private val KEY_SUB_POS_DP = "subtitle_pos_dp"
+    private val KEY_AUTO_CLOSE_SEC = "menu_auto_close_sec"
     private val KEY_SAVED_SUBS_META = "saved_subtitles_fifo_json"
     private val KEY_ACTIVE_SUB_ID = "active_saved_subtitle_id"
     private val MAX_SAVED_SUBS = 10
@@ -90,6 +102,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDetectedSubCount: TextView
     private lateinit var tvSyncOffset: TextView
     private lateinit var tvSubStyleInfo: TextView
+    private var tvAutoCloseSec: TextView? = null
+    private var sbAutoCloseSec: SeekBar? = null
+    private var tvAppVersionInfo: TextView? = null
     private lateinit var layoutTranslateProgress: LinearLayout
     private lateinit var pbTranslateProgress: ProgressBar
     private lateinit var tvTranslatePercent: TextView
@@ -102,9 +117,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pageSubtitles: LinearLayout
     private lateinit var pageSyncAndStyle: LinearLayout
     private lateinit var pageApiSettings: LinearLayout
+    private var pageExtraSettings: LinearLayout? = null
     private lateinit var btnTabSub: Button
     private lateinit var btnTabSync: Button
     private lateinit var btnTabApi: Button
+    private var btnTabExtra: Button? = null
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -126,6 +143,14 @@ class MainActivity : AppCompatActivity() {
 
     private var subtitleFontSizeSp: Float = 26f
     private var subtitlePosOffsetDp: Float = 24f
+    private var menuAutoCloseSec: Int = 5
+
+    private val autoCloseHandler = Handler(Looper.getMainLooper())
+    private val autoCloseRunnable = Runnable {
+        if (::menuContainer.isInitialized && menuContainer.visibility == View.VISIBLE && !isTranslating) {
+            closeMenu()
+        }
+    }
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
@@ -150,6 +175,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val openAssLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        resetMenuAutoCloseTimer()
         uri?.let {
             try {
                 val bytes = contentResolver.openInputStream(it)?.use { stream -> stream.readBytes() }
@@ -190,12 +216,179 @@ class MainActivity : AppCompatActivity() {
         pageSubtitles.visibility = if (pageIndex == 0) View.VISIBLE else View.GONE
         pageSyncAndStyle.visibility = if (pageIndex == 1) View.VISIBLE else View.GONE
         pageApiSettings.visibility = if (pageIndex == 2) View.VISIBLE else View.GONE
+        pageExtraSettings?.visibility = if (pageIndex == 3) View.VISIBLE else View.GONE
 
         val activeTint = ColorStateList.valueOf(Color.parseColor("#1565C0"))
         val inactiveTint = ColorStateList.valueOf(Color.parseColor("#2A2A2A"))
         btnTabSub.backgroundTintList = if (pageIndex == 0) activeTint else inactiveTint
         btnTabSync.backgroundTintList = if (pageIndex == 1) activeTint else inactiveTint
         btnTabApi.backgroundTintList = if (pageIndex == 2) activeTint else inactiveTint
+        btnTabExtra?.backgroundTintList = if (pageIndex == 3) activeTint else inactiveTint
+        resetMenuAutoCloseTimer()
+    }
+
+    private fun resetMenuAutoCloseTimer() {
+        autoCloseHandler.removeCallbacks(autoCloseRunnable)
+        if (::menuContainer.isInitialized && menuContainer.visibility == View.VISIBLE && menuAutoCloseSec in 3..10 && !isTranslating) {
+            autoCloseHandler.postDelayed(autoCloseRunnable, menuAutoCloseSec * 1000L)
+        }
+    }
+
+    private fun cancelMenuAutoCloseTimer() {
+        autoCloseHandler.removeCallbacks(autoCloseRunnable)
+    }
+
+    private fun updateAutoCloseLabel() {
+        tvAutoCloseSec?.text = if (menuAutoCloseSec == 0) "끔" else "${menuAutoCloseSec}초"
+    }
+
+    // ==================== 앱(APK) 자동 업데이트 ====================
+
+    private fun getCurrentVersionCodeSafe(): Int {
+        return try {
+            val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pInfo.longVersionCode.toInt()
+            } else {
+                @Suppress("DEPRECATION")
+                pInfo.versionCode
+            }
+        } catch (_: Exception) {
+            1
+        }
+    }
+
+    private fun getCurrentVersionNameSafe(): String {
+        return try {
+            val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            pInfo.versionName ?: "1.0"
+        } catch (_: Exception) {
+            "1.0"
+        }
+    }
+
+    private fun checkForAppUpdate(manualCheck: Boolean = false) {
+        if (manualCheck) {
+            tvAppVersionInfo?.text = "최신 버전 확인 중..."
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val req = Request.Builder()
+                    .url(UPDATE_JSON_URL)
+                    .addHeader("Cache-Control", "no-cache")
+                    .build()
+
+                val jsonStr = httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                    resp.body?.string() ?: ""
+                }
+
+                val localCode = getCurrentVersionCodeSafe()
+                val obj = JSONObject(jsonStr)
+                val remoteCode = obj.optInt("versionCode", localCode)
+                val remoteName = obj.optString("versionName", "")
+                val apkUrl = obj.optString("apkUrl", "").trim()
+                val notes = obj.optString("notes", "새 버전이 있습니다.")
+
+                withContext(Dispatchers.Main) {
+                    if (remoteCode > localCode && apkUrl.startsWith("https://")) {
+                        tvAppVersionInfo?.text = "새 버전 있음: $remoteName"
+                        if (!isFinishing && !isDestroyed) {
+                            cancelMenuAutoCloseTimer()
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("업데이트 알림 ($remoteName)")
+                                .setMessage(notes)
+                                .setPositiveButton("다운로드 및 설치") { _, _ ->
+                                    downloadAndInstallApk(apkUrl)
+                                }
+                                .setNegativeButton("나중에") { _, _ ->
+                                    resetMenuAutoCloseTimer()
+                                }
+                                .show()
+                        }
+                    } else if (manualCheck) {
+                        tvAppVersionInfo?.text = "현재 최신 버전 (${getCurrentVersionNameSafe()})"
+                        Toast.makeText(this@MainActivity, "이미 최신 버전입니다.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (manualCheck) {
+                        tvAppVersionInfo?.text = "업데이트 확인 실패: ${e.message}"
+                        Toast.makeText(this@MainActivity, "업데이트 확인 실패", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String) {
+        setStatus("새 APK 다운로드 중...")
+        tvAppVersionInfo?.text = "APK 다운로드 중..."
+        Toast.makeText(this, "업데이트 파일 다운로드 중...", Toast.LENGTH_SHORT).show()
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val updateDir = File(getExternalFilesDir(null), "updates").apply {
+                    if (!exists()) mkdirs()
+                }
+                val apkFile = File(updateDir, "update_latest.apk")
+
+                val req = Request.Builder().url(apkUrl).build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                    val bytes = resp.body?.bytes() ?: throw Exception("빈 APK 파일")
+                    apkFile.writeBytes(bytes)
+                }
+
+                withContext(Dispatchers.Main) {
+                    setStatus("다운로드 완료 — 설치 화면 여는 중...")
+                    tvAppVersionInfo?.text = "설치 화면 실행 중..."
+                    installApkFile(apkFile)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    setStatus("업데이트 다운로드 실패: ${e.message}")
+                    tvAppVersionInfo?.text = "다운로드 실패"
+                    Toast.makeText(this@MainActivity, "다운로드 실패: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun installApkFile(apkFile: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            Toast.makeText(this, "'출처를 알 수 없는 앱 허용'을 켠 뒤 다시 시도해 주세요.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val apkUri = FileProvider.getUriForFile(
+            this,
+            "$packageName.fileprovider",
+            apkFile
+        )
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(installIntent)
     }
 
     // ==================== 저장된 자막 목록(최대 10개 · 선입선출 내부 처리) ====================
@@ -426,7 +619,7 @@ class MainActivity : AppCompatActivity() {
             val file = File(getSubCacheDir(), entry.fileName)
             if (!file.exists()) return false
             val assText = file.readText(Charsets.UTF_8)
-            val parsed = sanitizeCuesForPlayback(parseAssToCues(assText))
+            val parsed = parseAssToCues(assText)
             if (parsed.isEmpty()) return false
 
             rawAssContent = assText
@@ -475,8 +668,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRecentSubtitlesDialog() {
+        cancelMenuAutoCloseTimer()
         val list = loadSavedSubtitleEntries()
         if (list.isEmpty()) {
+            resetMenuAutoCloseTimer()
             Toast.makeText(this, "저장된 자막이 없습니다. (최대 10개 자동 저장)", Toast.LENGTH_SHORT).show()
             return
         }
@@ -495,11 +690,16 @@ class MainActivity : AppCompatActivity() {
                 if (applySavedSubtitleEntry(chosen, bindToCurrentPage = true)) {
                     Toast.makeText(this, "${chosen.title} 적용", Toast.LENGTH_SHORT).show()
                 }
+                resetMenuAutoCloseTimer()
             }
             .setNeutralButton("현재 자막 끄기") { _, _ ->
                 turnOffCurrentSubtitleOnly("자막을 껐습니다.")
+                resetMenuAutoCloseTimer()
             }
-            .setNegativeButton("닫기", null)
+            .setNegativeButton("닫기") { _, _ ->
+                resetMenuAutoCloseTimer()
+            }
+            .setOnCancelListener { resetMenuAutoCloseTimer() }
             .show()
     }
 
@@ -545,7 +745,7 @@ class MainActivity : AppCompatActivity() {
 
         val decoded = decodeSubtitleBytes(unpackedBytes)
         val normalizedAss = normalizeAnySubtitleToAss(decoded)
-        val parsed = sanitizeCuesForPlayback(parseAssToCues(normalizedAss))
+        val parsed = parseAssToCues(normalizedAss)
         if (parsed.isEmpty()) {
             setStatus("자막 파일에서 대사를 찾지 못했습니다.")
             return false
@@ -561,6 +761,7 @@ class MainActivity : AppCompatActivity() {
             tvLoadedSubInfo.text = "$compactTitle · ${parsed.size}줄"
             tvStatusBanner.text = "자막 적용 및 저장 완료 (${parsed.size}줄)"
             Toast.makeText(this, "$compactTitle 적용 완료", Toast.LENGTH_SHORT).show()
+            resetMenuAutoCloseTimer()
         }
         return true
     }
@@ -594,8 +795,8 @@ class MainActivity : AppCompatActivity() {
         val result = ArrayList<SubtitleCue>(sorted.size)
         for (cue in sorted) {
             val prev = result.lastOrNull()
-            if (prev != null && cue.startSec < prev.endSec && (prev.endSec - cue.startSec) < 1.2) {
-                val adjustedEnd = (cue.startSec - 0.05).coerceAtLeast(prev.startSec + 0.2)
+            if (prev != null && cue.startSec < prev.endSec) {
+                val adjustedEnd = (cue.startSec - 0.02).coerceAtLeast(prev.startSec + 0.15)
                 result[result.lastIndex] = prev.copy(endSec = adjustedEnd)
             }
             result.add(cue)
@@ -676,6 +877,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== 애니시아(anissia.net) 연동 기능 ====================
 
     private fun startAnissiaSubtitleFlow() {
+        cancelMenuAutoCloseTimer()
         val extractJs = """
             (function() {
                 let animeTitle = "";
@@ -891,7 +1093,8 @@ class MainActivity : AppCompatActivity() {
                                 promptManualAnissiaSearch(detectedTitle, episodeNum)
                             }
                         }
-                        .setNegativeButton("취소", null)
+                        .setNegativeButton("취소") { _, _ -> resetMenuAutoCloseTimer() }
+                        .setOnCancelListener { resetMenuAutoCloseTimer() }
                         .show()
                 }
             }
@@ -915,9 +1118,12 @@ class MainActivity : AppCompatActivity() {
                 val q = input.text.toString().trim()
                 if (q.isNotEmpty()) {
                     searchAnissiaByOriginalOrEnglishTitle(q, episodeNum)
+                } else {
+                    resetMenuAutoCloseTimer()
                 }
             }
-            .setNegativeButton("취소", null)
+            .setNegativeButton("취소") { _, _ -> resetMenuAutoCloseTimer() }
+            .setOnCancelListener { resetMenuAutoCloseTimer() }
             .show()
     }
 
@@ -928,6 +1134,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 if (captions.isEmpty()) {
                     setStatus("등록된 애니시아 자막이 없습니다.")
+                    resetMenuAutoCloseTimer()
                     Toast.makeText(this@MainActivity, "등록된 자막 제작자가 없습니다.", Toast.LENGTH_SHORT).show()
                     return@withContext
                 }
@@ -955,7 +1162,8 @@ class MainActivity : AppCompatActivity() {
                     .setNeutralButton("다른 제목 검색") { _, _ ->
                         promptManualAnissiaSearch(anime.originalSubject.ifBlank { anime.subject }, targetEpisode)
                     }
-                    .setNegativeButton("닫기", null)
+                    .setNegativeButton("닫기") { _, _ -> resetMenuAutoCloseTimer() }
+                    .setOnCancelListener { resetMenuAutoCloseTimer() }
                     .show()
             }
         }
@@ -1076,9 +1284,11 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("닫기") { d, _ ->
                 subWebView.destroy()
                 d.dismiss()
+                resetMenuAutoCloseTimer()
             }
             .setOnDismissListener {
                 subWebView.destroy()
+                resetMenuAutoCloseTimer()
             }
             .create()
 
@@ -1478,6 +1688,9 @@ class MainActivity : AppCompatActivity() {
         tvDetectedSubCount = findViewById(R.id.tvDetectedSubCount)
         tvSyncOffset = findViewById(R.id.tvSyncOffset)
         tvSubStyleInfo = findViewById(R.id.tvSubStyleInfo)
+        tvAutoCloseSec = findViewById(R.id.tvAutoCloseSec)
+        sbAutoCloseSec = findViewById(R.id.sbAutoCloseSec)
+        tvAppVersionInfo = findViewById(R.id.tvAppVersionInfo)
         layoutTranslateProgress = findViewById(R.id.layoutTranslateProgress)
         pbTranslateProgress = findViewById(R.id.pbTranslateProgress)
         tvTranslatePercent = findViewById(R.id.tvTranslatePercent)
@@ -1490,13 +1703,22 @@ class MainActivity : AppCompatActivity() {
         pageSubtitles = findViewById(R.id.pageSubtitles)
         pageSyncAndStyle = findViewById(R.id.pageSyncAndStyle)
         pageApiSettings = findViewById(R.id.pageApiSettings)
+        pageExtraSettings = findViewById(R.id.pageExtraSettings)
         btnTabSub = findViewById(R.id.btnTabSub)
         btnTabSync = findViewById(R.id.btnTabSync)
         btnTabApi = findViewById(R.id.btnTabApi)
+        btnTabExtra = findViewById(R.id.btnTabExtra)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         subtitleFontSizeSp = prefs.getFloat(KEY_SUB_FONT_SP, defaultFontSizeSp()).coerceIn(12f, 44f)
         subtitlePosOffsetDp = prefs.getFloat(KEY_SUB_POS_DP, defaultPosOffsetDp()).coerceIn(-80f, 220f)
+        menuAutoCloseSec = prefs.getInt(KEY_AUTO_CLOSE_SEC, 5).let {
+            if (it == 0) 0 else it.coerceIn(3, 10)
+        }
+        sbAutoCloseSec?.progress = menuAutoCloseSec
+        updateAutoCloseLabel()
+        tvAppVersionInfo?.text = "현재 버전: ${getCurrentVersionNameSafe()}"
+
         updateSubStyleLabel()
         updateToggleButtonSizeForMode(false)
         switchMenuPage(0)
@@ -1514,9 +1736,38 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        sbAutoCloseSec?.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val adjusted = if (progress in 1..2) 3 else progress.coerceIn(0, 10)
+                if (adjusted != progress && fromUser) {
+                    seekBar?.progress = adjusted
+                }
+                menuAutoCloseSec = adjusted
+                updateAutoCloseLabel()
+                if (fromUser) {
+                    prefs.edit().putInt(KEY_AUTO_CLOSE_SEC, menuAutoCloseSec).apply()
+                    resetMenuAutoCloseTimer()
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                cancelMenuAutoCloseTimer()
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                resetMenuAutoCloseTimer()
+            }
+        })
+
+        findViewById<Button>(R.id.btnCheckUpdate)?.setOnClickListener {
+            cancelMenuAutoCloseTimer()
+            checkForAppUpdate(manualCheck = true)
+        }
+
         btnTabSub.setOnClickListener { switchMenuPage(0) }
         btnTabSync.setOnClickListener { switchMenuPage(1) }
         btnTabApi.setOnClickListener { switchMenuPage(2) }
+        btnTabExtra?.setOnClickListener { switchMenuPage(3) }
 
         btnToggleMenu.setOnClickListener {
             if (menuContainer.visibility == View.VISIBLE) {
@@ -1526,37 +1777,41 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        findViewById<TextView>(R.id.btnClosePanel).setOnClickListener {
+        findViewById<TextView>(R.id.btnClosePanel)?.setOnClickListener {
             closeMenu()
         }
 
-        findViewById<Button>(R.id.btnClearSub).setOnClickListener {
+        findViewById<Button>(R.id.btnClearSub)?.setOnClickListener {
             turnOffCurrentSubtitleOnly("자막을 껐습니다.")
             Toast.makeText(this, "자막을 껐습니다.", Toast.LENGTH_SHORT).show()
+            resetMenuAutoCloseTimer()
         }
 
         btnRecentSubs.setOnClickListener {
             showRecentSubtitlesDialog()
         }
 
-        findViewById<Button>(R.id.btnAnissiaSub).setOnClickListener {
+        findViewById<Button>(R.id.btnAnissiaSub)?.setOnClickListener {
             startAnissiaSubtitleFlow()
         }
 
-        findViewById<Button>(R.id.btnApiKey).setOnClickListener {
+        findViewById<Button>(R.id.btnApiKey)?.setOnClickListener {
             showApiKeyDialog()
         }
 
-        findViewById<Button>(R.id.btnReloadPage).setOnClickListener {
+        findViewById<Button>(R.id.btnReloadPage)?.setOnClickListener {
+            resetMenuAutoCloseTimer()
             setStatus("페이지 새로고침 중...")
             webView.reload()
         }
 
-        findViewById<Button>(R.id.btnLoadAss).setOnClickListener {
+        findViewById<Button>(R.id.btnLoadAss)?.setOnClickListener {
+            cancelMenuAutoCloseTimer()
             openAssLauncher.launch(arrayOf("*/*"))
         }
 
         btnRetryTranslate.setOnClickListener {
+            resetMenuAutoCloseTimer()
             if (isTranslating) {
                 Toast.makeText(this, "이미 번역이 진행 중입니다.", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -1568,7 +1823,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        findViewById<Button>(R.id.btnAiTranslate).setOnClickListener {
+        findViewById<Button>(R.id.btnAiTranslate)?.setOnClickListener {
+            resetMenuAutoCloseTimer()
             if (isTranslating) {
                 Toast.makeText(this, "이미 번역이 진행 중입니다.", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -1587,40 +1843,45 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        findViewById<Button>(R.id.btnSyncMinus01).setOnClickListener { adjustSync(-0.1) }
-        findViewById<Button>(R.id.btnSyncPlus01).setOnClickListener { adjustSync(0.1) }
-        findViewById<Button>(R.id.btnSyncMinus1).setOnClickListener { adjustSync(-1.0) }
-        findViewById<Button>(R.id.btnSyncPlus1).setOnClickListener { adjustSync(1.0) }
+        findViewById<Button>(R.id.btnSyncMinus01)?.setOnClickListener { adjustSync(-0.1); resetMenuAutoCloseTimer() }
+        findViewById<Button>(R.id.btnSyncPlus01)?.setOnClickListener { adjustSync(0.1); resetMenuAutoCloseTimer() }
+        findViewById<Button>(R.id.btnSyncMinus1)?.setOnClickListener { adjustSync(-1.0); resetMenuAutoCloseTimer() }
+        findViewById<Button>(R.id.btnSyncPlus1)?.setOnClickListener { adjustSync(1.0); resetMenuAutoCloseTimer() }
         tvSyncOffset.setOnClickListener {
             syncOffsetSec = 0.0
             updateSyncLabel()
             updateSavedSyncForActiveSubtitle(0.0)
             setStatus("자막 싱크가 0.0초로 초기화되었습니다.")
+            resetMenuAutoCloseTimer()
         }
 
-        findViewById<Button>(R.id.btnFontMinus).setOnClickListener {
+        findViewById<Button>(R.id.btnFontMinus)?.setOnClickListener {
             subtitleFontSizeSp = (subtitleFontSizeSp - 2f).coerceAtLeast(12f)
             saveSubStylePrefs()
             updateSubStyleLabel()
             updateSubtitlePositionInstant(customView != null)
+            resetMenuAutoCloseTimer()
         }
-        findViewById<Button>(R.id.btnFontPlus).setOnClickListener {
+        findViewById<Button>(R.id.btnFontPlus)?.setOnClickListener {
             subtitleFontSizeSp = (subtitleFontSizeSp + 2f).coerceAtMost(44f)
             saveSubStylePrefs()
             updateSubStyleLabel()
             updateSubtitlePositionInstant(customView != null)
+            resetMenuAutoCloseTimer()
         }
-        findViewById<Button>(R.id.btnPosUp).setOnClickListener {
+        findViewById<Button>(R.id.btnPosUp)?.setOnClickListener {
             subtitlePosOffsetDp = (subtitlePosOffsetDp + 10f).coerceAtMost(220f)
             saveSubStylePrefs()
             updateSubStyleLabel()
             updateSubtitlePositionInstant(customView != null)
+            resetMenuAutoCloseTimer()
         }
-        findViewById<Button>(R.id.btnPosDown).setOnClickListener {
+        findViewById<Button>(R.id.btnPosDown)?.setOnClickListener {
             subtitlePosOffsetDp = (subtitlePosOffsetDp - 10f).coerceAtLeast(-80f)
             saveSubStylePrefs()
             updateSubStyleLabel()
             updateSubtitlePositionInstant(customView != null)
+            resetMenuAutoCloseTimer()
         }
         tvSubStyleInfo.setOnClickListener {
             subtitleFontSizeSp = defaultFontSizeSp()
@@ -1629,6 +1890,7 @@ class MainActivity : AppCompatActivity() {
             updateSubStyleLabel()
             updateSubtitlePositionInstant(customView != null)
             setStatus("자막 크기 및 위치가 기본값으로 초기화되었습니다.")
+            resetMenuAutoCloseTimer()
         }
 
         val cookieManager = CookieManager.getInstance()
@@ -1764,6 +2026,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         startNativeSubtitleRenderLoop()
+        checkForAppUpdate(manualCheck = false)
         webView.loadUrl("https://reanime.cz/")
     }
 
@@ -1773,9 +2036,11 @@ class MainActivity : AppCompatActivity() {
         menuContainer.visibility = View.VISIBLE
         menuContainer.bringToFront()
         controlOverlay.visibility = View.GONE
+        resetMenuAutoCloseTimer()
     }
 
     private fun closeMenu() {
+        cancelMenuAutoCloseTimer()
         menuContainer.visibility = View.GONE
         controlOverlay.visibility = View.VISIBLE
         controlOverlay.bringToFront()
@@ -2113,6 +2378,24 @@ class MainActivity : AppCompatActivity() {
                     return false;
                 }
 
+                function pushVideoStateNow() {
+                    const vids = document.querySelectorAll('video');
+                    for (let i = 0; i < vids.length; i++) {
+                        const v = vids[i];
+                        if (v.readyState > 0 && !isNaN(v.currentTime) && v.duration > 0) {
+                            const ctrlVisible = detectControlsVisible(v);
+                            if (window.AndroidBridge) {
+                                window.AndroidBridge.onVideoState(v.currentTime, ctrlVisible);
+                            } else if (window.top) {
+                                window.top.postMessage({ __reanimeTime: v.currentTime, __reanimeControls: ctrlVisible }, '*');
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                document.addEventListener('timeupdate', pushVideoStateNow, true);
+
                 setInterval(function() {
                     try {
                         if (window === window.top) {
@@ -2132,19 +2415,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
-                        const vids = document.querySelectorAll('video');
-                        for (let i = 0; i < vids.length; i++) {
-                            const v = vids[i];
-                            if (v.readyState > 0 && !isNaN(v.currentTime) && v.duration > 0) {
-                                const ctrlVisible = detectControlsVisible(v);
-                                if (window.AndroidBridge) {
-                                    window.AndroidBridge.onVideoState(v.currentTime, ctrlVisible);
-                                } else if (window.top) {
-                                    window.top.postMessage({ __reanimeTime: v.currentTime, __reanimeControls: ctrlVisible }, '*');
-                                }
-                                break;
-                            }
-                        }
+                        pushVideoStateNow();
                         document.querySelectorAll('video track[src]').forEach(function(tr) {
                             if (tr.src) {
                                 if (window.AndroidBridge) {
@@ -2155,7 +2426,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         });
                     } catch(e) {}
-                }, 120);
+                }, 80);
             })();
         """.trimIndent()
 
@@ -2242,7 +2513,7 @@ class MainActivity : AppCompatActivity() {
                     val now = latestVideoTimeSec
                     if (now >= 0) {
                         val targetTime = now + syncOffsetSec
-                        val matched = cues.filter { targetTime >= it.startSec && targetTime <= it.endSec }
+                        val matched = cues.filter { targetTime >= it.startSec && targetTime < it.endSec }
                         if (matched.isNotEmpty()) {
                             val combined = matched.joinToString("\n") { it.text }
                             if (tvNativeSubtitle.text.toString() != combined) {
@@ -2264,7 +2535,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                delay(50)
+                delay(40)
             }
         }
     }
@@ -2281,6 +2552,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showApiKeyDialog() {
+        cancelMenuAutoCloseTimer()
         val input = EditText(this).apply {
             hint = "AIzaSy..."
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
@@ -2301,8 +2573,10 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     setStatus("API 키가 삭제되었습니다.")
                 }
+                resetMenuAutoCloseTimer()
             }
-            .setNegativeButton("취소", null)
+            .setNegativeButton("취소") { _, _ -> resetMenuAutoCloseTimer() }
+            .setOnCancelListener { resetMenuAutoCloseTimer() }
             .show()
     }
 
@@ -2333,6 +2607,7 @@ class MainActivity : AppCompatActivity() {
         when {
             payloads.isEmpty() -> {
                 setStatus("감지된 자막 없음 — 재생 후 CC를 켜거나 파일을 첨부하세요.")
+                resetMenuAutoCloseTimer()
                 Toast.makeText(
                     this,
                     "자막이 감지되지 않았습니다. 영상을 재생하고 플레이어 자막(CC)을 한 번 켠 뒤 다시 눌러주세요.",
@@ -2347,6 +2622,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             else -> {
+                cancelMenuAutoCloseTimer()
                 AlertDialog.Builder(this)
                     .setTitle("한국어로 번역할 원본 자막 선택")
                     .setItems(labels.toTypedArray()) { _, which ->
@@ -2356,7 +2632,8 @@ class MainActivity : AppCompatActivity() {
                             downloadSubtitleAndTranslate(payloads[which])
                         }
                     }
-                    .setNegativeButton("취소", null)
+                    .setNegativeButton("취소") { _, _ -> resetMenuAutoCloseTimer() }
+                    .setOnCancelListener { resetMenuAutoCloseTimer() }
                     .show()
             }
         }
@@ -2366,6 +2643,7 @@ class MainActivity : AppCompatActivity() {
         val assConverted = normalizeAnySubtitleToAss(rawSub)
         if (!assConverted.contains("Dialogue:")) {
             setStatus("오류: 자막 대사(Dialogue)가 비어 있습니다.")
+            resetMenuAutoCloseTimer()
             Toast.makeText(this, "선택한 항목에 자막 대사가 없습니다.", Toast.LENGTH_SHORT).show()
             return
         }
@@ -2402,6 +2680,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleTranslateError(errMessage: String) {
+        cancelMenuAutoCloseTimer()
         updateTranslateProgress(0, visible = false)
         setRetryTranslateVisible(true)
         setStatus("API 번역 오류 — '번역 새로고침'으로 다시 시도하세요.")
@@ -2416,7 +2695,8 @@ class MainActivity : AppCompatActivity() {
                     detectAllSubtitlesAndPrompt()
                 }
             }
-            .setNegativeButton("닫기", null)
+            .setNegativeButton("닫기") { _, _ -> resetMenuAutoCloseTimer() }
+            .setOnCancelListener { resetMenuAutoCloseTimer() }
             .show()
     }
 
@@ -2575,6 +2855,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         isTranslating = true
+        cancelMenuAutoCloseTimer()
         setRetryTranslateVisible(false)
         setStatus("AI 번역 준비 중...")
         updateTranslateProgress(5, visible = true)
@@ -2707,7 +2988,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 영어 잔존 대사 자동 재번역 패스
                 val leftoverIndices = dialogueIndices.indices.filter { idx ->
                     val cols = lines[dialogueIndices[idx]].trimStart().substring(9).split(",")
                     val currentText = if (cols.size >= 10) cols.subList(9, cols.size).joinToString(",") else ""
@@ -2747,6 +3027,7 @@ class MainActivity : AppCompatActivity() {
                         updateTranslateProgress(100, visible = true)
                         setStatus("한국어 번역 완료 및 저장됨! (총 ${originalTexts.size}줄)")
                         Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
+                        resetMenuAutoCloseTimer()
                     }
                 }
             } catch (e: Exception) {
@@ -2776,6 +3057,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelMenuAutoCloseTimer()
         scope.cancel()
     }
 }
