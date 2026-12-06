@@ -1,18 +1,22 @@
 package com.example.reanime
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.util.Base64
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -29,12 +33,10 @@ import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
-    // =========================================================================
-    // [설정] OpenAI API 키 입력 (sk-로 시작하는 키)
-    // =========================================================================
     private val OPENAI_API_ENDPOINT = "https://api.openai.com/v1/chat/completions"
-    private val OPENAI_API_KEY = "YOUR_OPENAI_API_KEY"
     private val OPENAI_MODEL = "gpt-4o-mini"
+    private val PREFS_NAME = "reanime_prefs"
+    private val KEY_OPENAI_API = "openai_api_key"
 
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
@@ -81,12 +83,21 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webView)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
 
+        findViewById<Button>(R.id.btnApiKey).setOnClickListener {
+            showApiKeyDialog()
+        }
+
         findViewById<Button>(R.id.btnLoadAss).setOnClickListener {
             openAssLauncher.launch(arrayOf("*/*"))
         }
 
-        // AI 번역 버튼: 1) 첨부된 ASS 우선 번역 -> 2) 없으면 웹 자막 트랙 자동 추출 후 OpenAI 번역
         findViewById<Button>(R.id.btnAiTranslate).setOnClickListener {
+            if (getSavedApiKey().isBlank()) {
+                Toast.makeText(this, "먼저 OpenAI API 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
+                showApiKeyDialog()
+                return@setOnClickListener
+            }
+
             if (rawAssContent.isNotEmpty()) {
                 translateAssWithOpenAI(rawAssContent)
             } else {
@@ -118,12 +129,10 @@ class MainActivity : AppCompatActivity() {
                 val url = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
                 val lowerUrl = url.lowercase()
 
-                // 1. 광고 차단
                 if (adBlockHosts.any { lowerUrl.contains(it) }) {
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
 
-                // 2. 웹 플레이어가 불러오는 외부 자막(.vtt / .srt / .ass) URL 자동 포착
                 if (lowerUrl.contains(".vtt") || lowerUrl.contains(".srt") || lowerUrl.contains(".ass")) {
                     interceptedWebSubtitleUrl = url
                 }
@@ -192,13 +201,45 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // 요청하신 신규 도메인 적용
         webView.loadUrl("https://reanime.cz/")
     }
 
-    /**
-     * 로컬 ASS 파일이 없을 때, 웹 플레이어의 <track> 또는 네트워크로 포착된 자막 파일을 가져와 ASS 형식으로 변환 후 OpenAI 번역 실행
-     */
+    private fun getSavedApiKey(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_OPENAI_API, "")?.trim() ?: ""
+    }
+
+    private fun saveApiKey(key: String) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_OPENAI_API, key.trim()).apply()
+    }
+
+    private fun showApiKeyDialog() {
+        val input = EditText(this).apply {
+            hint = "sk-..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setText(getSavedApiKey())
+            setSelection(text.length)
+            setPadding(48, 32, 48, 32)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("OpenAI API 키 설정")
+            .setMessage("발급받은 OpenAI API 키(sk-...)를 입력하세요. 한 번 저장하면 자동 유지됩니다.")
+            .setView(input)
+            .setPositiveButton("저장") { _, _ ->
+                val entered = input.text.toString().trim()
+                saveApiKey(entered)
+                if (entered.isNotEmpty()) {
+                    Toast.makeText(this, "API 키가 저장되었습니다.", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "API 키가 삭제되었습니다.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
     private fun extractWebSubtitleAndTranslate() {
         val extractJs = """
             (function() {
@@ -391,8 +432,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun translateAssWithOpenAI(assContent: String) {
-        if (OPENAI_API_KEY == "YOUR_OPENAI_API_KEY" || OPENAI_API_KEY.isBlank()) {
-            Toast.makeText(this, "MainActivity.kt에 OpenAI API 키를 먼저 입력해 주세요.", Toast.LENGTH_LONG).show()
+        val apiKey = getSavedApiKey()
+        if (apiKey.isBlank()) {
+            showApiKeyDialog()
             return
         }
 
@@ -438,7 +480,7 @@ class MainActivity : AppCompatActivity() {
 
                     val req = Request.Builder()
                         .url(OPENAI_API_ENDPOINT)
-                        .addHeader("Authorization", "Bearer $OPENAI_API_KEY")
+                        .addHeader("Authorization", "Bearer $apiKey")
                         .addHeader("Content-Type", "application/json")
                         .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
                         .build()
