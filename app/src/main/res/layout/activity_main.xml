@@ -16,6 +16,28 @@
         android:background="#000000"
         android:visibility="gone" />
 
+    <!-- 전체화면 비디오 위에도 항상 표시되는 안드로이드 네이티브 자막 레이어 -->
+    <TextView
+        android:id="@+id/tvNativeSubtitle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginHorizontal="20dp"
+        android:layout_marginBottom="44dp"
+        android:background="#99000000"
+        android:gravity="center"
+        android:lineSpacingExtra="4dp"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="6dp"
+        android:shadowColor="#000000"
+        android:shadowDx="2"
+        android:shadowDy="2"
+        android:shadowRadius="4"
+        android:textColor="#FFFFFF"
+        android:textSize="19sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <!-- 우측 상단 접이식 컨트롤 영역 -->
     <LinearLayout
         android:id="@+id/controlOverlay"
