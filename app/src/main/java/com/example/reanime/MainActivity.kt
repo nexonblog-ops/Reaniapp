@@ -96,6 +96,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlOverlay: FrameLayout
     private lateinit var btnToggleMenu: Button
     private lateinit var btnRecentSubs: Button
+
+    private lateinit var pageSubtitles: LinearLayout
+    private lateinit var pageSyncAndStyle: LinearLayout
+    private lateinit var pageApiSettings: LinearLayout
+    private lateinit var btnTabSub: Button
+    private lateinit var btnTabSync: Button
+    private lateinit var btnTabApi: Button
+
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -113,8 +121,6 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var playerBottomCssPx: Float = -1f
     @Volatile private var isTranslating: Boolean = false
     @Volatile private var isSearchingTitle: Boolean = false
-    private var lastLayoutFullscreenMode: Boolean? = null
-    private var lastLayoutControlsState: Boolean? = null
 
     private var subtitleFontSizeSp: Float = 26f
     private var subtitlePosOffsetDp: Float = 24f
@@ -122,11 +128,13 @@ class MainActivity : AppCompatActivity() {
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
     private val searchTitleCache = mutableMapOf<String, String>()
+    private val koreanTitleCache = mutableMapOf<String, String>()
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -144,7 +152,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val bytes = contentResolver.openInputStream(it)?.use { stream -> stream.readBytes() }
                     ?: throw Exception("파일을 읽을 수 없습니다.")
-                applySubtitleBytes(bytes, "파일 업로드")
+                applySubtitleBytes(bytes, "파일")
             } catch (e: Exception) {
                 setStatus("파일 읽기 실패: ${e.message}")
             }
@@ -163,7 +171,33 @@ class MainActivity : AppCompatActivity() {
         return if (isTabletDevice()) 24f else 0f
     }
 
-    // ==================== 선입선출(FIFO) 최대 10개 자막 & 싱크 저장소 ====================
+    private fun updateToggleButtonSizeForMode(isFullscreen: Boolean) {
+        val density = resources.displayMetrics.density
+        // 작은 화면(비전체화면)은 46dp로 넉넉히, 전체화면은 방해 최소화를 위해 34dp 유지
+        val sizePx = if (isFullscreen) (34f * density).toInt() else (46f * density).toInt()
+        val marginBottomPx = if (isFullscreen) (36f * density).toInt() else (48f * density).toInt()
+
+        btnToggleMenu.layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
+        btnToggleMenu.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isFullscreen) 17f else 22f)
+
+        val overlayLp = controlOverlay.layoutParams as FrameLayout.LayoutParams
+        overlayLp.bottomMargin = marginBottomPx
+        controlOverlay.layoutParams = overlayLp
+    }
+
+    private fun switchMenuPage(pageIndex: Int) {
+        pageSubtitles.visibility = if (pageIndex == 0) View.VISIBLE else View.GONE
+        pageSyncAndStyle.visibility = if (pageIndex == 1) View.VISIBLE else View.GONE
+        pageApiSettings.visibility = if (pageIndex == 2) View.VISIBLE else View.GONE
+
+        val activeColor = Color.parseColor("#1565C0")
+        val inactiveColor = Color.parseColor("#2A2A2A")
+        btnTabSub.setBackgroundColor(if (pageIndex == 0) activeColor else inactiveColor)
+        btnTabSync.setBackgroundColor(if (pageIndex == 1) activeColor else inactiveColor)
+        btnTabApi.setBackgroundColor(if (pageIndex == 2) activeColor else inactiveColor)
+    }
+
+    // ==================== 저장된 자막 목록(최대 10개 · 선입선출 내부 처리) ====================
 
     private fun getSubCacheDir(): File {
         val dir = File(filesDir, "sub_cache")
@@ -230,24 +264,99 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildDisplayTitleForCurrentPage(sourceLabel: String): String {
-        val pagePart = try {
-            val rawTitle = webView.title?.trim().orEmpty()
-            rawTitle
-                .replace(Regex("""Watch\s+""", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("""Re:?Anime.*$""", RegexOption.IGNORE_CASE), "")
-                .trim()
-        } catch (_: Exception) {
-            ""
-        }
-        return if (pagePart.isNotBlank()) {
-            "$pagePart [$sourceLabel]"
-        } else {
-            sourceLabel
+    private fun formatShortKoreanTitle(rawTitle: String, epNum: String, tag: String): String {
+        val cleanBase = rawTitle
+            .replace(Regex("""Watch\s+""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""Episode\s*\d+(?:\.\d+)?.*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""Re:?Anime.*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+
+        val korBase = koreanTitleCache[cleanBase]
+            ?: if (cleanBase.any { it in '\uAC00'..'\uD7A3' }) {
+                cleanBase
+            } else {
+                cleanBase.take(18).ifBlank { "작품" }
+            }
+
+        val epPart = if (epNum.isNotBlank()) " ${epNum}화" else ""
+        return "$korBase$epPart ($tag)"
+    }
+
+    private fun buildCompactKoreanTitleAsync(sourceTag: String, onReady: (String) -> Unit) {
+        val extractJs = """
+            (function() {
+                let title = "";
+                let ep = "";
+                const bodyText = document.body ? document.body.innerText : "";
+                const m = bodyText.match(/Home\s*>\s*([^\n>]+)\s*>\s*Episode\s*(\d+(?:\.\d+)?)/i);
+                if (m) {
+                    title = m[1].trim();
+                    ep = m[2].trim();
+                } else {
+                    const dt = document.title || "";
+                    const em = dt.match(/Episode\s*(\d+(?:\.\d+)?)/i);
+                    if (em) ep = em[1];
+                    title = dt.replace(/Watch\s+/i, "").replace(/Episode\s*\d+.*$/i, "").replace(/Re:?Anime.*$/i, "").trim();
+                }
+                return JSON.stringify({ title: title, ep: ep });
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(extractJs) { jsonStr ->
+            var rawTitle = ""
+            var ep = ""
+            try {
+                if (!jsonStr.isNullOrBlank() && jsonStr != "null") {
+                    val obj = JSONObject(JSONTokener(jsonStr).nextValue().toString())
+                    rawTitle = obj.optString("title", "").trim()
+                    ep = obj.optString("ep", "").trim()
+                }
+            } catch (_: Exception) {}
+
+            if (rawTitle.isBlank()) {
+                onReady(formatShortKoreanTitle("", ep, sourceTag))
+                return@evaluateJavascript
+            }
+
+            if (rawTitle.any { it in '\uAC00'..'\uD7A3' }) {
+                koreanTitleCache[rawTitle] = rawTitle
+                onReady(formatShortKoreanTitle(rawTitle, ep, sourceTag))
+                return@evaluateJavascript
+            }
+
+            if (koreanTitleCache.containsKey(rawTitle)) {
+                onReady(formatShortKoreanTitle(rawTitle, ep, sourceTag))
+                return@evaluateJavascript
+            }
+
+            scope.launch(Dispatchers.IO) {
+                var korTitle = ""
+                try {
+                    val encoded = URLEncoder.encode(rawTitle, "UTF-8")
+                    val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t&q=$encoded"
+                    val req = Request.Builder().url(url).addHeader("User-Agent", "Mozilla/5.0").build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val arr = JSONArray(resp.body?.string() ?: "")
+                            val sentences = arr.getJSONArray(0)
+                            val sb = StringBuilder()
+                            for (i in 0 until sentences.length()) {
+                                sb.append(sentences.getJSONArray(i).getString(0))
+                            }
+                            korTitle = sb.toString().trim()
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                val finalTitle = if (korTitle.isNotBlank()) korTitle else rawTitle.take(18)
+                koreanTitleCache[rawTitle] = finalTitle
+                withContext(Dispatchers.Main) {
+                    onReady(formatShortKoreanTitle(rawTitle, ep, sourceTag))
+                }
+            }
         }
     }
 
-    // 최대 10개 선입선출(FIFO) 저장: 11번째 저장 시 가장 오래전(맨 앞) 항목 자동 삭제
     private fun saveCurrentSubtitleToFifoCache(
         assText: String,
         cueCount: Int,
@@ -272,7 +381,6 @@ class MainActivity : AppCompatActivity() {
             list.removeAt(oldIdx)
         }
 
-        // 선입선출(FIFO): 10개를 초과하면 맨 처음(가장 오래된) 항목을 지움
         while (list.size >= MAX_SAVED_SUBS) {
             val oldest = list.removeAt(0)
             try {
@@ -327,8 +435,9 @@ class MainActivity : AppCompatActivity() {
             currentActiveSubTitle = entry.title
             enableHideOriginalSubtitlesFlag()
 
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putString(KEY_ACTIVE_SUB_ID, entry.id).apply()
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_ACTIVE_SUB_ID, entry.id)
+                .apply()
 
             if (bindToCurrentPage) {
                 val curPage = normalizePageKey(lastPageUrl)
@@ -344,8 +453,8 @@ class MainActivity : AppCompatActivity() {
 
             runOnUiThread {
                 updateSyncLabel()
-                tvLoadedSubInfo.text = "${entry.title} (${parsed.size}줄)"
-                tvStatusBanner.text = "저장된 자막 적용됨 (${parsed.size}줄, 싱크 ${String.format(Locale.US, "%.1fs", syncOffsetSec)})"
+                tvLoadedSubInfo.text = "${entry.title} · ${parsed.size}줄"
+                tvStatusBanner.text = "자막 적용됨 (${String.format(Locale.US, "%+.1fs", syncOffsetSec)})"
             }
             true
         } catch (_: Exception) {
@@ -367,28 +476,27 @@ class MainActivity : AppCompatActivity() {
     private fun showRecentSubtitlesDialog() {
         val list = loadSavedSubtitleEntries()
         if (list.isEmpty()) {
-            Toast.makeText(this, "저장된 최근 자막이 없습니다. (최대 10개 자동 저장)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "저장된 자막이 없습니다. (최대 10개 자동 저장)", Toast.LENGTH_SHORT).show()
             return
         }
 
-        // 최신순으로 표시하되 삭제 시엔 오래된 순(FIFO) 유지
         val reversed = list.asReversed()
         val items = reversed.map { entry ->
-            val activeMark = if (entry.id == currentActiveSubId && activeCues.isNotEmpty()) "✔ [현재] " else ""
+            val activeMark = if (entry.id == currentActiveSubId && activeCues.isNotEmpty()) "✔ " else ""
             val syncStr = String.format(Locale.US, "%+.1fs", entry.syncSec)
-            "$activeMark${entry.title} (${entry.cueCount}줄 · 싱크 $syncStr)"
+            "$activeMark${entry.title} · 싱크 $syncStr"
         }.toTypedArray()
 
         AlertDialog.Builder(this)
-            .setTitle("저장된 자막 목록 (${list.size}/${MAX_SAVED_SUBS}개 · 선입선출)")
+            .setTitle("저장된 자막 목록 (${list.size}/${MAX_SAVED_SUBS}개)")
             .setItems(items) { _, idx ->
                 val chosen = reversed[idx]
                 if (applySavedSubtitleEntry(chosen, bindToCurrentPage = true)) {
-                    Toast.makeText(this, "'${chosen.title}' 자막으로 전환했습니다.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "${chosen.title} 적용", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNeutralButton("현재 자막 끄기") { _, _ ->
-                turnOffCurrentSubtitleOnly("자막을 껐습니다. ('최근'에서 다시 켤 수 있습니다)")
+                turnOffCurrentSubtitleOnly("자막을 껐습니다.")
             }
             .setNegativeButton("닫기", null)
             .show()
@@ -432,13 +540,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySubtitleBytes(bytes: ByteArray, sourceLabel: String): Boolean {
         val (unpackedBytes, wasZip) = extractSubtitleFromZipIfNeeded(bytes)
-        val finalLabel = if (wasZip) "$sourceLabel(ZIP해제)" else sourceLabel
+        val finalTag = if (wasZip) "$sourceLabel/ZIP" else sourceLabel
 
         val decoded = decodeSubtitleBytes(unpackedBytes)
         val normalizedAss = normalizeAnySubtitleToAss(decoded)
         val parsed = parseAssToCues(normalizedAss)
         if (parsed.isEmpty()) {
-            setStatus(if (wasZip) "ZIP 안에 자막 파일(.smi/.ass/.srt)이 없거나 읽을 수 없습니다." else "자막 파일에서 대사를 찾지 못했습니다.")
+            setStatus("자막 파일에서 대사를 찾지 못했습니다.")
             return false
         }
 
@@ -447,14 +555,11 @@ class MainActivity : AppCompatActivity() {
         syncOffsetSec = 0.0
         enableHideOriginalSubtitlesFlag()
 
-        val displayTitle = buildDisplayTitleForCurrentPage(finalLabel)
-        saveCurrentSubtitleToFifoCache(normalizedAss, parsed.size, displayTitle, syncOffsetSec)
-
-        runOnUiThread {
-            updateSyncLabel()
-            tvLoadedSubInfo.text = "$displayTitle (${parsed.size}줄)"
-            tvStatusBanner.text = "$finalLabel 자막 적용 및 저장 완료 (${parsed.size}줄)"
-            Toast.makeText(this, "$finalLabel 자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
+        buildCompactKoreanTitleAsync(finalTag) { compactTitle ->
+            saveCurrentSubtitleToFifoCache(normalizedAss, parsed.size, compactTitle, syncOffsetSec)
+            tvLoadedSubInfo.text = "$compactTitle · ${parsed.size}줄"
+            tvStatusBanner.text = "자막 적용 및 저장 완료 (${parsed.size}줄)"
+            Toast.makeText(this, "$compactTitle 적용 완료", Toast.LENGTH_SHORT).show()
         }
         return true
     }
@@ -715,7 +820,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun searchAnissiaByOriginalOrEnglishTitle(detectedTitle: String, episodeNum: String) {
         setStatus("애니시아 자동 조회 중: '$detectedTitle'...")
-        Toast.makeText(this, "'$detectedTitle' 원제/영문 후보 자동 조회 중...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "'$detectedTitle' 후보 자동 조회 중...", Toast.LENGTH_SHORT).show()
 
         scope.launch(Dispatchers.IO) {
             val candidates = resolveOriginalAndEnglishCandidates(detectedTitle)
@@ -844,7 +949,7 @@ class MainActivity : AppCompatActivity() {
         val lower = directUrl.lowercase().substringBefore('?')
 
         if (lower.endsWith(".smi") || lower.endsWith(".ass") || lower.endsWith(".srt") || lower.endsWith(".zip") || directUrl.contains("drive.google.com/uc?export=download")) {
-            setStatus("애니시아 자막 즉시 다운로드 중 (${caption.name})...")
+            setStatus("애니시아 자막 다운로드 중 (${caption.name})...")
             scope.launch(Dispatchers.IO) {
                 try {
                     val req = Request.Builder()
@@ -862,7 +967,7 @@ class MainActivity : AppCompatActivity() {
 
                     withContext(Dispatchers.Main) {
                         if (resultBytes != null && resultBytes.isNotEmpty()) {
-                            if (applySubtitleBytes(resultBytes, "애니시아(${caption.name})")) {
+                            if (applySubtitleBytes(resultBytes, "애니시아")) {
                                 return@withContext
                             }
                         }
@@ -972,7 +1077,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 withContext(Dispatchers.Main) {
-                    if (applySubtitleBytes(bytes, "애니시아($creatorName)")) {
+                    if (applySubtitleBytes(bytes, "애니시아")) {
                         onSuccess()
                     } else {
                         Toast.makeText(this@MainActivity, "자막 대사를 찾지 못했습니다. 파일을 확인해 주세요.", Toast.LENGTH_LONG).show()
@@ -1261,7 +1366,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 현재 화면에 띄우는 자막만 끄기 (저장된 10개 목록은 유지)
     private fun turnOffCurrentSubtitleOnly(reason: String) {
         activeCues = emptyList()
         rawAssContent = ""
@@ -1276,7 +1380,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 페이지 이동 시 감지 URL 목록만 갱신하고, 해당 페이지에 저장된 자막이 있으면 자동 복원, 없으면 기존 자막 유지
     private fun handlePageChangedPreserveSubtitle(newUrl: String) {
         latestVideoTimeSec = -1.0
         isPlayerControlsVisible = false
@@ -1294,7 +1397,7 @@ class MainActivity : AppCompatActivity() {
             updateTranslateProgress(0, visible = false)
             updateDetectedCountLabel()
             if (activeCues.isNotEmpty()) {
-                tvStatusBanner.text = "페이지 이동 — 기존 자막·싱크 유지됨 (변경은 '최근'/'끄기')"
+                tvStatusBanner.text = "페이지 이동 — 기존 자막·싱크 유지됨"
             } else {
                 tvStatusBanner.text = "준비 완료"
             }
@@ -1305,7 +1408,7 @@ class MainActivity : AppCompatActivity() {
         val total = synchronized(capturedSubBodies) { capturedSubBodies.size } +
                 synchronized(detectedSubtitleUrls) { detectedSubtitleUrls.size }
         if (total > 0) {
-            tvDetectedSubCount.text = "감지된 자막 ${total}개 준비됨 (AI 번역 가능)"
+            tvDetectedSubCount.text = "감지된 자막 ${total}개 준비됨"
             tvDetectedSubCount.setTextColor(Color.parseColor("#88FF88"))
         } else {
             tvDetectedSubCount.text = "Reanime 자막 자동 감지 대기중"
@@ -1341,14 +1444,22 @@ class MainActivity : AppCompatActivity() {
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
         btnRecentSubs = findViewById(R.id.btnRecentSubs)
 
+        pageSubtitles = findViewById(R.id.pageSubtitles)
+        pageSyncAndStyle = findViewById(R.id.pageSyncAndStyle)
+        pageApiSettings = findViewById(R.id.pageApiSettings)
+        btnTabSub = findViewById(R.id.btnTabSub)
+        btnTabSync = findViewById(R.id.btnTabSync)
+        btnTabApi = findViewById(R.id.btnTabApi)
+
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         subtitleFontSizeSp = prefs.getFloat(KEY_SUB_FONT_SP, defaultFontSizeSp()).coerceIn(12f, 44f)
         subtitlePosOffsetDp = prefs.getFloat(KEY_SUB_POS_DP, defaultPosOffsetDp()).coerceIn(-80f, 220f)
         updateSubStyleLabel()
+        updateToggleButtonSizeForMode(false)
+        switchMenuPage(0)
 
         tvNativeSubtitle.setShadowLayer(6f, 2f, 2f, Color.BLACK)
 
-        // 앱 재실행 시 마지막으로 쓰던 자막과 싱크 자동 복원
         restoreLastSavedSubtitleOnLaunch()
 
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
@@ -1359,6 +1470,10 @@ class MainActivity : AppCompatActivity() {
                 updateSubtitlePositionInstant(false)
             }
         }
+
+        btnTabSub.setOnClickListener { switchMenuPage(0) }
+        btnTabSync.setOnClickListener { switchMenuPage(1) }
+        btnTabApi.setOnClickListener { switchMenuPage(2) }
 
         btnToggleMenu.setOnClickListener {
             if (menuContainer.visibility == View.VISIBLE) {
@@ -1373,7 +1488,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnClearSub).setOnClickListener {
-            turnOffCurrentSubtitleOnly("자막을 껐습니다. ('최근'에서 다시 적용 가능)")
+            turnOffCurrentSubtitleOnly("자막을 껐습니다.")
             Toast.makeText(this, "자막을 껐습니다.", Toast.LENGTH_SHORT).show()
         }
 
@@ -1389,6 +1504,11 @@ class MainActivity : AppCompatActivity() {
             showApiKeyDialog()
         }
 
+        findViewById<Button>(R.id.btnReloadPage).setOnClickListener {
+            setStatus("페이지 새로고침 중...")
+            webView.reload()
+        }
+
         findViewById<Button>(R.id.btnLoadAss).setOnClickListener {
             openAssLauncher.launch(arrayOf("*/*"))
         }
@@ -1399,7 +1519,8 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             if (getSavedApiKey().isBlank()) {
-                Toast.makeText(this, "먼저 Gemini API 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "먼저 API 키 탭에서 Gemini API 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
+                switchMenuPage(2)
                 showApiKeyDialog()
                 return@setOnClickListener
             }
@@ -1542,6 +1663,7 @@ class MainActivity : AppCompatActivity() {
                 fullscreenContainer.visibility = View.VISIBLE
                 fullscreenContainer.addView(view)
 
+                updateToggleButtonSizeForMode(true)
                 updateSubtitlePositionInstant(true)
                 tvNativeSubtitle.bringToFront()
                 controlOverlay.bringToFront()
@@ -1560,6 +1682,7 @@ class MainActivity : AppCompatActivity() {
                 customView = null
                 customViewCallback?.onCustomViewHidden()
 
+                updateToggleButtonSizeForMode(false)
                 updateSubtitlePositionInstant(false)
                 tvNativeSubtitle.bringToFront()
                 controlOverlay.bringToFront()
@@ -1577,7 +1700,6 @@ class MainActivity : AppCompatActivity() {
                 } else if (customView != null) {
                     webView.webChromeClient?.onHideCustomView()
                 } else if (webView.canGoBack()) {
-                    // 뒤로 가기 시에도 적용된 자막과 싱크를 지우지 않고 유지
                     webView.goBack()
                 } else {
                     isEnabled = false
@@ -2155,7 +2277,7 @@ class MainActivity : AppCompatActivity() {
 
         when {
             payloads.isEmpty() -> {
-                setStatus("감지된 자막 없음 — 영상 재생 후 CC를 켜거나 파일을 첨부하세요.")
+                setStatus("감지된 자막 없음 — 재생 후 CC를 켜거나 파일을 첨부하세요.")
                 Toast.makeText(
                     this,
                     "자막이 감지되지 않았습니다. 영상을 재생하고 플레이어 자막(CC)을 한 번 켠 뒤 다시 눌러주세요.",
@@ -2217,10 +2339,32 @@ class MainActivity : AppCompatActivity() {
                     prepareRawTextAndTranslate(rawSub)
                 }
             } catch (e: Exception) {
-                setStatus("자막 다운로드 실패: ${e.message}")
-                updateTranslateProgress(0, visible = false)
+                withContext(Dispatchers.Main) {
+                    handleTranslateError("자막 다운로드 오류: ${e.message}")
+                }
             }
         }
+    }
+
+    private fun handleTranslateError(errMessage: String) {
+        updateTranslateProgress(0, visible = false)
+        setStatus("번역 오류 — 다시 시도하거나 새로고침하세요.")
+
+        AlertDialog.Builder(this)
+            .setTitle("AI 번역 오류")
+            .setMessage("$errMessage\n\n연결이 끊겼거나 응답이 지연되었습니다. 바로 다시 시도하거나 페이지를 새로고침할 수 있습니다.")
+            .setPositiveButton("다시 시도") { _, _ ->
+                if (rawAssContent.isNotEmpty()) {
+                    translateAssWithGemini(rawAssContent)
+                } else {
+                    detectAllSubtitlesAndPrompt()
+                }
+            }
+            .setNeutralButton("페이지 새로고침") { _, _ ->
+                webView.reload()
+            }
+            .setNegativeButton("닫기", null)
+            .show()
     }
 
     private fun convertVttOrSrtToAss(content: String): String {
@@ -2352,6 +2496,7 @@ class MainActivity : AppCompatActivity() {
     private fun translateAssWithGemini(assContent: String) {
         val apiKey = getSavedApiKey()
         if (apiKey.isBlank()) {
+            switchMenuPage(2)
             showApiKeyDialog()
             return
         }
@@ -2378,8 +2523,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (originalTexts.isEmpty()) {
-                    setStatus("번역할 자막 대사가 없습니다.")
-                    updateTranslateProgress(0, visible = false)
+                    withContext(Dispatchers.Main) {
+                        updateTranslateProgress(0, visible = false)
+                        setStatus("번역할 자막 대사가 없습니다.")
+                    }
                     isTranslating = false
                     return@launch
                 }
@@ -2414,24 +2561,41 @@ class MainActivity : AppCompatActivity() {
                         setStatus("AI 번역 중 [$activeModel]... (${chunkIdx + 1}/$totalChunks 구간, $endIdx/${originalTexts.size}줄)")
 
                         val req = buildTranslateRequest(activeModel, apiKey, systemPrompt, batch)
-                        httpClient.newCall(req).execute().use { resp ->
-                            val bodyText = resp.body?.string() ?: ""
-                            if (resp.isSuccessful) {
-                                responseStr = bodyText
-                                chunkSuccess = true
-                            } else {
-                                val apiErrMsg = try {
-                                    JSONObject(bodyText).getJSONObject("error").getString("message")
-                                } catch (_: Exception) {
-                                    resp.message
-                                }
-                                lastErr = "HTTP ${resp.code}: $apiErrMsg"
 
-                                if (resp.code == 429 || resp.code == 404) {
-                                    currentModelIdx++
-                                    if (currentModelIdx < TRANSLATE_MODELS.size) {
-                                        setStatus("$activeModel 한도 도달 → ${TRANSLATE_MODELS[currentModelIdx]} 모델로 자동 전환...")
+                        var attempt = 0
+                        var executed = false
+                        while (attempt < 2 && !executed) {
+                            attempt++
+                            try {
+                                httpClient.newCall(req).execute().use { resp ->
+                                    val bodyText = resp.body?.string() ?: ""
+                                    if (resp.isSuccessful) {
+                                        responseStr = bodyText
+                                        chunkSuccess = true
+                                    } else {
+                                        val apiErrMsg = try {
+                                            JSONObject(bodyText).getJSONObject("error").getString("message")
+                                        } catch (_: Exception) {
+                                            resp.message
+                                        }
+                                        lastErr = "HTTP ${resp.code}: $apiErrMsg"
+
+                                        if (resp.code == 429 || resp.code == 404) {
+                                            currentModelIdx++
+                                            if (currentModelIdx < TRANSLATE_MODELS.size) {
+                                                setStatus("${TRANSLATE_MODELS[currentModelIdx]} 모델로 전환 중...")
+                                            }
+                                        } else {
+                                            throw Exception(lastErr)
+                                        }
                                     }
+                                }
+                                executed = true
+                            } catch (netErr: Exception) {
+                                lastErr = netErr.message ?: "네트워크 오류"
+                                if (attempt < 2) {
+                                    setStatus("연결 재시도 중...")
+                                    delay(1000)
                                 } else {
                                     throw Exception(lastErr)
                                 }
@@ -2440,7 +2604,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (!chunkSuccess) {
-                        throw Exception("모든 무료 모델 한도 초과 ($lastErr)")
+                        throw Exception("번역 요청 실패 ($lastErr)")
                     }
 
                     val rawText = JSONObject(responseStr)
@@ -2490,17 +2654,17 @@ class MainActivity : AppCompatActivity() {
                 rawAssContent = finishedAss
                 val finalParsed = parseAssToCues(finishedAss)
                 withContext(Dispatchers.Main) {
-                    val displayTitle = buildDisplayTitleForCurrentPage("AI 번역")
-                    saveCurrentSubtitleToFifoCache(finishedAss, finalParsed.size, displayTitle, syncOffsetSec)
-                    tvLoadedSubInfo.text = "$displayTitle (${finalParsed.size}줄)"
-                    updateTranslateProgress(100, visible = true)
-                    setStatus("한국어 번역 완료 및 자동 저장됨! 100% (총 ${originalTexts.size}줄)")
-                    Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
+                    buildCompactKoreanTitleAsync("AI번역") { compactTitle ->
+                        saveCurrentSubtitleToFifoCache(finishedAss, finalParsed.size, compactTitle, syncOffsetSec)
+                        tvLoadedSubInfo.text = "$compactTitle · ${finalParsed.size}줄"
+                        updateTranslateProgress(100, visible = true)
+                        setStatus("한국어 번역 완료 및 저장됨! (총 ${originalTexts.size}줄)")
+                        Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (e: Exception) {
-                setStatus("번역 실패: ${e.message}")
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "번역 오류: ${e.message}", Toast.LENGTH_LONG).show()
+                    handleTranslateError(e.message ?: "알 수 없는 오류")
                 }
             } finally {
                 isTranslating = false
