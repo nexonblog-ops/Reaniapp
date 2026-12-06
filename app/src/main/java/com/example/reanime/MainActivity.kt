@@ -40,6 +40,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.Locale
@@ -63,10 +64,22 @@ class MainActivity : AppCompatActivity() {
     private val KEY_GEMINI_API = "gemini_api_key"
     private val KEY_SUB_FONT_SP = "subtitle_font_sp"
     private val KEY_SUB_POS_DP = "subtitle_pos_dp"
+    private val KEY_SAVED_SUBS_META = "saved_subtitles_fifo_json"
+    private val KEY_ACTIVE_SUB_ID = "active_saved_subtitle_id"
+    private val MAX_SAVED_SUBS = 10
 
     data class SubtitleCue(val startSec: Double, val endSec: Double, val text: String)
     data class AnissiaAnimeItem(val animeNo: Int, val subject: String, val originalSubject: String, val captionCount: Int)
     data class AnissiaCaptionItem(val episode: String, val name: String, val website: String, val updDt: String)
+    data class SavedSubtitleEntry(
+        val id: String,
+        val title: String,
+        val pageUrl: String,
+        val fileName: String,
+        val cueCount: Int,
+        val syncSec: Double,
+        val savedAtMs: Long
+    )
 
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
@@ -82,10 +95,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var menuContainer: LinearLayout
     private lateinit var controlOverlay: FrameLayout
     private lateinit var btnToggleMenu: Button
+    private lateinit var btnRecentSubs: Button
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private var rawAssContent: String = ""
+    private var currentActiveSubId: String = ""
+    private var currentActiveSubTitle: String = ""
     private var lastPageUrl: String = ""
     @Volatile private var activeCues: List<SubtitleCue> = emptyList()
     @Volatile private var latestVideoTimeSec: Double = -1.0
@@ -147,6 +163,237 @@ class MainActivity : AppCompatActivity() {
         return if (isTabletDevice()) 24f else 0f
     }
 
+    // ==================== 선입선출(FIFO) 최대 10개 자막 & 싱크 저장소 ====================
+
+    private fun getSubCacheDir(): File {
+        val dir = File(filesDir, "sub_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun normalizePageKey(url: String): String {
+        return url.substringBefore('#').trimEnd('/')
+    }
+
+    private fun loadSavedSubtitleEntries(): MutableList<SavedSubtitleEntry> {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SAVED_SUBS_META, "[]") ?: "[]"
+        val list = mutableListOf<SavedSubtitleEntry>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val fileName = obj.optString("fileName", "")
+                val f = File(getSubCacheDir(), fileName)
+                if (fileName.isNotBlank() && f.exists()) {
+                    list.add(
+                        SavedSubtitleEntry(
+                            id = obj.optString("id", ""),
+                            title = obj.optString("title", "저장된 자막"),
+                            pageUrl = obj.optString("pageUrl", ""),
+                            fileName = fileName,
+                            cueCount = obj.optInt("cueCount", 0),
+                            syncSec = obj.optDouble("syncSec", 0.0),
+                            savedAtMs = obj.optLong("savedAtMs", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun writeSavedSubtitleEntries(list: List<SavedSubtitleEntry>) {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(JSONObject().apply {
+                put("id", item.id)
+                put("title", item.title)
+                put("pageUrl", item.pageUrl)
+                put("fileName", item.fileName)
+                put("cueCount", item.cueCount)
+                put("syncSec", item.syncSec)
+                put("savedAtMs", item.savedAtMs)
+            })
+        }
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_SAVED_SUBS_META, arr.toString())
+            .apply()
+        updateRecentButtonLabel(list.size)
+    }
+
+    private fun updateRecentButtonLabel(count: Int = loadSavedSubtitleEntries().size) {
+        runOnUiThread {
+            if (::btnRecentSubs.isInitialized) {
+                btnRecentSubs.text = "최근($count)"
+            }
+        }
+    }
+
+    private fun buildDisplayTitleForCurrentPage(sourceLabel: String): String {
+        val pagePart = try {
+            val rawTitle = webView.title?.trim().orEmpty()
+            rawTitle
+                .replace(Regex("""Watch\s+""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""Re:?Anime.*$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+        } catch (_: Exception) {
+            ""
+        }
+        return if (pagePart.isNotBlank()) {
+            "$pagePart [$sourceLabel]"
+        } else {
+            sourceLabel
+        }
+    }
+
+    // 최대 10개 선입선출(FIFO) 저장: 11번째 저장 시 가장 오래전(맨 앞) 항목 자동 삭제
+    private fun saveCurrentSubtitleToFifoCache(
+        assText: String,
+        cueCount: Int,
+        displayTitle: String,
+        syncSec: Double,
+        existingId: String? = null
+    ) {
+        if (assText.isBlank() || cueCount <= 0) return
+        val list = loadSavedSubtitleEntries()
+        val pageKey = normalizePageKey(lastPageUrl)
+
+        val targetId = existingId?.takeIf { it.isNotBlank() }
+            ?: if (pageKey.isNotBlank()) {
+                list.firstOrNull { it.pageUrl == pageKey }?.id
+            } else {
+                null
+            } ?: "sub_${System.currentTimeMillis()}"
+
+        val oldIdx = list.indexOfFirst { it.id == targetId }
+        val fileName = if (oldIdx != -1) list[oldIdx].fileName else "$targetId.ass"
+        if (oldIdx != -1) {
+            list.removeAt(oldIdx)
+        }
+
+        // 선입선출(FIFO): 10개를 초과하면 맨 처음(가장 오래된) 항목을 지움
+        while (list.size >= MAX_SAVED_SUBS) {
+            val oldest = list.removeAt(0)
+            try {
+                File(getSubCacheDir(), oldest.fileName).delete()
+            } catch (_: Exception) {}
+        }
+
+        try {
+            File(getSubCacheDir(), fileName).writeText(assText, Charsets.UTF_8)
+            val entry = SavedSubtitleEntry(
+                id = targetId,
+                title = displayTitle,
+                pageUrl = pageKey,
+                fileName = fileName,
+                cueCount = cueCount,
+                syncSec = syncSec,
+                savedAtMs = System.currentTimeMillis()
+            )
+            list.add(entry)
+            currentActiveSubId = targetId
+            currentActiveSubTitle = displayTitle
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_ACTIVE_SUB_ID, targetId)
+                .apply()
+            writeSavedSubtitleEntries(list)
+        } catch (_: Exception) {}
+    }
+
+    private fun updateSavedSyncForActiveSubtitle(newSyncSec: Double) {
+        if (currentActiveSubId.isBlank()) return
+        val list = loadSavedSubtitleEntries()
+        val idx = list.indexOfFirst { it.id == currentActiveSubId }
+        if (idx != -1) {
+            val cur = list[idx]
+            list[idx] = cur.copy(syncSec = newSyncSec)
+            writeSavedSubtitleEntries(list)
+        }
+    }
+
+    private fun applySavedSubtitleEntry(entry: SavedSubtitleEntry, bindToCurrentPage: Boolean = true): Boolean {
+        return try {
+            val file = File(getSubCacheDir(), entry.fileName)
+            if (!file.exists()) return false
+            val assText = file.readText(Charsets.UTF_8)
+            val parsed = parseAssToCues(assText)
+            if (parsed.isEmpty()) return false
+
+            rawAssContent = assText
+            activeCues = parsed
+            syncOffsetSec = entry.syncSec
+            currentActiveSubId = entry.id
+            currentActiveSubTitle = entry.title
+            enableHideOriginalSubtitlesFlag()
+
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(KEY_ACTIVE_SUB_ID, entry.id).apply()
+
+            if (bindToCurrentPage) {
+                val curPage = normalizePageKey(lastPageUrl)
+                if (curPage.isNotBlank() && curPage != entry.pageUrl) {
+                    val list = loadSavedSubtitleEntries()
+                    val idx = list.indexOfFirst { it.id == entry.id }
+                    if (idx != -1) {
+                        list[idx] = list[idx].copy(pageUrl = curPage)
+                        writeSavedSubtitleEntries(list)
+                    }
+                }
+            }
+
+            runOnUiThread {
+                updateSyncLabel()
+                tvLoadedSubInfo.text = "${entry.title} (${parsed.size}줄)"
+                tvStatusBanner.text = "저장된 자막 적용됨 (${parsed.size}줄, 싱크 ${String.format(Locale.US, "%.1fs", syncOffsetSec)})"
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun restoreLastSavedSubtitleOnLaunch() {
+        val list = loadSavedSubtitleEntries()
+        updateRecentButtonLabel(list.size)
+        if (list.isEmpty()) return
+
+        val activeId = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_SUB_ID, "") ?: ""
+        val target = list.firstOrNull { it.id == activeId } ?: list.last()
+        applySavedSubtitleEntry(target, bindToCurrentPage = false)
+    }
+
+    private fun showRecentSubtitlesDialog() {
+        val list = loadSavedSubtitleEntries()
+        if (list.isEmpty()) {
+            Toast.makeText(this, "저장된 최근 자막이 없습니다. (최대 10개 자동 저장)", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // 최신순으로 표시하되 삭제 시엔 오래된 순(FIFO) 유지
+        val reversed = list.asReversed()
+        val items = reversed.map { entry ->
+            val activeMark = if (entry.id == currentActiveSubId && activeCues.isNotEmpty()) "✔ [현재] " else ""
+            val syncStr = String.format(Locale.US, "%+.1fs", entry.syncSec)
+            "$activeMark${entry.title} (${entry.cueCount}줄 · 싱크 $syncStr)"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("저장된 자막 목록 (${list.size}/${MAX_SAVED_SUBS}개 · 선입선출)")
+            .setItems(items) { _, idx ->
+                val chosen = reversed[idx]
+                if (applySavedSubtitleEntry(chosen, bindToCurrentPage = true)) {
+                    Toast.makeText(this, "'${chosen.title}' 자막으로 전환했습니다.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("현재 자막 끄기") { _, _ ->
+                turnOffCurrentSubtitleOnly("자막을 껐습니다. ('최근'에서 다시 켤 수 있습니다)")
+            }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
     private fun extractSubtitleFromZipIfNeeded(bytes: ByteArray): Pair<ByteArray, Boolean> {
         val isZip = bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
         if (!isZip) return Pair(bytes, false)
@@ -197,11 +444,16 @@ class MainActivity : AppCompatActivity() {
 
         rawAssContent = normalizedAss
         activeCues = parsed
+        syncOffsetSec = 0.0
         enableHideOriginalSubtitlesFlag()
 
+        val displayTitle = buildDisplayTitleForCurrentPage(finalLabel)
+        saveCurrentSubtitleToFifoCache(normalizedAss, parsed.size, displayTitle, syncOffsetSec)
+
         runOnUiThread {
-            tvLoadedSubInfo.text = "$finalLabel 완료: 총 ${parsed.size}줄 적용됨"
-            tvStatusBanner.text = "$finalLabel 자막 적용 완료 (${parsed.size}줄)"
+            updateSyncLabel()
+            tvLoadedSubInfo.text = "$displayTitle (${parsed.size}줄)"
+            tvStatusBanner.text = "$finalLabel 자막 적용 및 저장 완료 (${parsed.size}줄)"
             Toast.makeText(this, "$finalLabel 자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
         }
         return true
@@ -329,7 +581,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 영문/로마자 제목으로 AniList에서 일본어 원제(native), 로마자(romaji), 영문(english) 후보를 수집
     private fun resolveOriginalAndEnglishCandidates(rawTitle: String): List<String> {
         val candidates = linkedSetOf<String>()
         val cleaned = rawTitle.trim()
@@ -462,7 +713,6 @@ class MainActivity : AppCompatActivity() {
         return list
     }
 
-    // 영문/로마자/일문 원제 후보로 애니시아 자동 조회
     private fun searchAnissiaByOriginalOrEnglishTitle(detectedTitle: String, episodeNum: String) {
         setStatus("애니시아 자동 조회 중: '$detectedTitle'...")
         Toast.makeText(this, "'$detectedTitle' 원제/영문 후보 자동 조회 중...", Toast.LENGTH_SHORT).show()
@@ -1011,24 +1261,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun clearAllSubtitleState(reason: String, clearDetectedList: Boolean = true) {
+    // 현재 화면에 띄우는 자막만 끄기 (저장된 10개 목록은 유지)
+    private fun turnOffCurrentSubtitleOnly(reason: String) {
         activeCues = emptyList()
         rawAssContent = ""
         latestVideoTimeSec = -1.0
         isPlayerControlsVisible = false
-        syncOffsetSec = 0.0
-        if (clearDetectedList) {
-            synchronized(detectedSubtitleUrls) { detectedSubtitleUrls.clear() }
-            synchronized(capturedSubBodies) { capturedSubBodies.clear() }
-        }
         runOnUiThread {
             tvNativeSubtitle.text = ""
             tvNativeSubtitle.visibility = View.GONE
-            tvLoadedSubInfo.text = "적용된 자막 없음 (.ass / .srt / .smi / .zip)"
+            tvLoadedSubInfo.text = "자막 꺼짐 ('최근'에서 다시 적용 가능)"
             updateTranslateProgress(0, visible = false)
-            updateSyncLabel()
-            updateDetectedCountLabel()
             tvStatusBanner.text = reason
+        }
+    }
+
+    // 페이지 이동 시 감지 URL 목록만 갱신하고, 해당 페이지에 저장된 자막이 있으면 자동 복원, 없으면 기존 자막 유지
+    private fun handlePageChangedPreserveSubtitle(newUrl: String) {
+        latestVideoTimeSec = -1.0
+        isPlayerControlsVisible = false
+        synchronized(detectedSubtitleUrls) { detectedSubtitleUrls.clear() }
+        synchronized(capturedSubBodies) { capturedSubBodies.clear() }
+
+        val pageKey = normalizePageKey(newUrl)
+        val matchedSaved = loadSavedSubtitleEntries().lastOrNull { it.pageUrl == pageKey }
+        if (matchedSaved != null) {
+            applySavedSubtitleEntry(matchedSaved, bindToCurrentPage = false)
+            return
+        }
+
+        runOnUiThread {
+            updateTranslateProgress(0, visible = false)
+            updateDetectedCountLabel()
+            if (activeCues.isNotEmpty()) {
+                tvStatusBanner.text = "페이지 이동 — 기존 자막·싱크 유지됨 (변경은 '최근'/'끄기')"
+            } else {
+                tvStatusBanner.text = "준비 완료"
+            }
         }
     }
 
@@ -1070,6 +1339,7 @@ class MainActivity : AppCompatActivity() {
         menuContainer = findViewById(R.id.menuContainer)
         controlOverlay = findViewById(R.id.controlOverlay)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
+        btnRecentSubs = findViewById(R.id.btnRecentSubs)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         subtitleFontSizeSp = prefs.getFloat(KEY_SUB_FONT_SP, defaultFontSizeSp()).coerceIn(12f, 44f)
@@ -1077,6 +1347,9 @@ class MainActivity : AppCompatActivity() {
         updateSubStyleLabel()
 
         tvNativeSubtitle.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+
+        // 앱 재실행 시 마지막으로 쓰던 자막과 싱크 자동 복원
+        restoreLastSavedSubtitleOnLaunch()
 
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
         registerUniversalIframeScript()
@@ -1100,8 +1373,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnClearSub).setOnClickListener {
-            clearAllSubtitleState("자막이 초기화되었습니다.", clearDetectedList = false)
+            turnOffCurrentSubtitleOnly("자막을 껐습니다. ('최근'에서 다시 적용 가능)")
             Toast.makeText(this, "자막을 껐습니다.", Toast.LENGTH_SHORT).show()
+        }
+
+        btnRecentSubs.setOnClickListener {
+            showRecentSubtitlesDialog()
         }
 
         findViewById<Button>(R.id.btnAnissiaSub).setOnClickListener {
@@ -1141,6 +1418,7 @@ class MainActivity : AppCompatActivity() {
         tvSyncOffset.setOnClickListener {
             syncOffsetSec = 0.0
             updateSyncLabel()
+            updateSavedSyncForActiveSubtitle(0.0)
             setStatus("자막 싱크가 0.0초로 초기화되었습니다.")
         }
 
@@ -1231,7 +1509,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageStarted(view, url, favicon)
                 if (!url.isNullOrBlank() && url != lastPageUrl) {
                     lastPageUrl = url
-                    clearAllSubtitleState("새 페이지 이동 — 자막 초기화됨", clearDetectedList = true)
+                    handlePageChangedPreserveSubtitle(url)
                 }
             }
 
@@ -1239,7 +1517,7 @@ class MainActivity : AppCompatActivity() {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 if (!url.isNullOrBlank() && url != lastPageUrl) {
                     lastPageUrl = url
-                    clearAllSubtitleState("페이지 전환 — 이전 자막 자동 해제됨", clearDetectedList = true)
+                    handlePageChangedPreserveSubtitle(url)
                 }
             }
 
@@ -1299,7 +1577,7 @@ class MainActivity : AppCompatActivity() {
                 } else if (customView != null) {
                     webView.webChromeClient?.onHideCustomView()
                 } else if (webView.canGoBack()) {
-                    clearAllSubtitleState("뒤로 이동 — 자막 초기화됨", clearDetectedList = true)
+                    // 뒤로 가기 시에도 적용된 자막과 싱크를 지우지 않고 유지
                     webView.goBack()
                 } else {
                     isEnabled = false
@@ -1314,6 +1592,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openMenu() {
         updateDetectedCountLabel()
+        updateRecentButtonLabel()
         menuContainer.visibility = View.VISIBLE
         menuContainer.bringToFront()
         controlOverlay.visibility = View.GONE
@@ -1330,6 +1609,7 @@ class MainActivity : AppCompatActivity() {
         val raw = syncOffsetSec + deltaSec
         syncOffsetSec = (raw * 10.0).roundToLong() / 10.0
         updateSyncLabel()
+        updateSavedSyncForActiveSubtitle(syncOffsetSec)
     }
 
     private fun updateSyncLabel() {
@@ -2206,10 +2486,15 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                rawAssContent = lines.joinToString("\n")
-                updateTranslateProgress(100, visible = true)
-                setStatus("한국어 번역 완료! 100% (총 ${originalTexts.size}줄)")
+                val finishedAss = lines.joinToString("\n")
+                rawAssContent = finishedAss
+                val finalParsed = parseAssToCues(finishedAss)
                 withContext(Dispatchers.Main) {
+                    val displayTitle = buildDisplayTitleForCurrentPage("AI 번역")
+                    saveCurrentSubtitleToFifoCache(finishedAss, finalParsed.size, displayTitle, syncOffsetSec)
+                    tvLoadedSubInfo.text = "$displayTitle (${finalParsed.size}줄)"
+                    updateTranslateProgress(100, visible = true)
+                    setStatus("한국어 번역 완료 및 자동 저장됨! 100% (총 ${originalTexts.size}줄)")
                     Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
