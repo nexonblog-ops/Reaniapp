@@ -51,6 +51,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var tvNativeSubtitle: TextView
+    private lateinit var tvStatusBanner: TextView
+    private lateinit var tvLoadedSubInfo: TextView
+    private lateinit var tvDetectedSubCount: TextView
     private lateinit var tvSyncOffset: TextView
     private lateinit var menuContainer: LinearLayout
     private lateinit var btnToggleMenu: Button
@@ -63,8 +66,12 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var syncOffsetSec: Double = 0.0
     @Volatile private var playerBottomCssPx: Float = -1f
     @Volatile private var playerHeightCssPx: Float = -1f
+    @Volatile private var isTranslating: Boolean = false
 
+    // 감지된 자막 URL 및 브라우저 내부에서 직접 캡처한 원문 자막 저장소
     private val detectedSubtitleUrls = linkedSetOf<String>()
+    private val capturedSubBodies = linkedMapOf<String, String>()
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -94,7 +101,7 @@ class MainActivity : AppCompatActivity() {
 
                 val parsed = parseAssToCues(normalizedAss)
                 if (parsed.isEmpty()) {
-                    Toast.makeText(this, "자막 대사를 찾지 못했습니다. (.ass 또는 .srt 파일인지 확인해 주세요)", Toast.LENGTH_LONG).show()
+                    setStatus("자막 파일에서 대사를 찾지 못했습니다.")
                     return@let
                 }
 
@@ -102,9 +109,11 @@ class MainActivity : AppCompatActivity() {
                 activeCues = parsed
                 enableHideOriginalSubtitlesFlag()
 
+                tvLoadedSubInfo.text = "업로드 완료: 총 ${parsed.size}줄 적용됨"
+                setStatus("자막 업로드 적용 완료 (${parsed.size}줄)")
                 Toast.makeText(this, "자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
-                Toast.makeText(this, "자막 파일 읽기 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+                setStatus("파일 읽기 실패: ${e.message}")
             }
         }
     }
@@ -132,16 +141,54 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onSubtitleUrlFound(url: String) {
-            if (url.startsWith("http")) {
+            if (url.isNotBlank() && isLikelySubtitleUrl(url)) {
                 synchronized(detectedSubtitleUrls) {
                     detectedSubtitleUrls.add(url)
                 }
+                runOnUiThread { updateDetectedCountLabel() }
+            }
+        }
+
+        @JavascriptInterface
+        fun onRawSubtitleCaptured(label: String, rawText: String) {
+            if (rawText.contains("-->") || rawText.contains("Dialogue:", ignoreCase = true)) {
+                val key = label.ifBlank { "캡처된 자막 #${capturedSubBodies.size + 1}" }
+                synchronized(capturedSubBodies) {
+                    capturedSubBodies[key] = rawText
+                }
+                runOnUiThread { updateDetectedCountLabel() }
             }
         }
 
         @JavascriptInterface
         fun hasCustomSubtitle(): Boolean {
             return activeCues.isNotEmpty()
+        }
+    }
+
+    private fun isLikelySubtitleUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.endsWith(".ts") || lower.endsWith(".m4s") || lower.endsWith(".mp4") || lower.endsWith(".jpg") || lower.endsWith(".png")) {
+            return false
+        }
+        return lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.startsWith("blob:")
+    }
+
+    private fun updateDetectedCountLabel() {
+        val total = synchronized(capturedSubBodies) { capturedSubBodies.size } +
+                synchronized(detectedSubtitleUrls) { detectedSubtitleUrls.size }
+        if (total > 0) {
+            tvDetectedSubCount.text = "감지된 자막 ${total}개 준비됨 (AI 번역 가능)"
+            tvDetectedSubCount.setTextColor(Color.parseColor("#88FF88"))
+        } else {
+            tvDetectedSubCount.text = "Reanime 자막 자동 감지 대기중"
+            tvDetectedSubCount.setTextColor(Color.parseColor("#999999"))
+        }
+    }
+
+    private fun setStatus(msg: String) {
+        runOnUiThread {
+            tvStatusBanner.text = msg
         }
     }
 
@@ -154,6 +201,9 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webView)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
         tvNativeSubtitle = findViewById(R.id.tvNativeSubtitle)
+        tvStatusBanner = findViewById(R.id.tvStatusBanner)
+        tvLoadedSubInfo = findViewById(R.id.tvLoadedSubInfo)
+        tvDetectedSubCount = findViewById(R.id.tvDetectedSubCount)
         tvSyncOffset = findViewById(R.id.tvSyncOffset)
         menuContainer = findViewById(R.id.menuContainer)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
@@ -167,23 +217,27 @@ class MainActivity : AppCompatActivity() {
             if (menuContainer.visibility == View.VISIBLE) {
                 closeMenu()
             } else {
-                menuContainer.visibility = View.VISIBLE
-                btnToggleMenu.text = "×"
+                openMenu()
             }
         }
 
-        findViewById<Button>(R.id.btnApiKey).setOnClickListener {
+        findViewById<TextView>(R.id.btnClosePanel).setOnClickListener {
             closeMenu()
+        }
+
+        findViewById<Button>(R.id.btnApiKey).setOnClickListener {
             showApiKeyDialog()
         }
 
         findViewById<Button>(R.id.btnLoadAss).setOnClickListener {
-            closeMenu()
             openAssLauncher.launch(arrayOf("*/*"))
         }
 
         findViewById<Button>(R.id.btnAiTranslate).setOnClickListener {
-            closeMenu()
+            if (isTranslating) {
+                Toast.makeText(this, "이미 번역이 진행 중입니다.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             if (getSavedApiKey().isBlank()) {
                 Toast.makeText(this, "먼저 Gemini API 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
                 showApiKeyDialog()
@@ -197,7 +251,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 자막 싱크 조절 버튼 (-0.1초 / +0.1초 / -1초 / +1초 / 클릭 초기화)
+        // 3구간: 자막 싱크 조절 (-1.0s / -0.1s / +0.1s / +1.0s / 초기화)
         findViewById<Button>(R.id.btnSyncMinus01).setOnClickListener { adjustSync(-0.1) }
         findViewById<Button>(R.id.btnSyncPlus01).setOnClickListener { adjustSync(0.1) }
         findViewById<Button>(R.id.btnSyncMinus1).setOnClickListener { adjustSync(-1.0) }
@@ -205,7 +259,7 @@ class MainActivity : AppCompatActivity() {
         tvSyncOffset.setOnClickListener {
             syncOffsetSec = 0.0
             updateSyncLabel()
-            Toast.makeText(this, "자막 싱크가 0.0초로 초기화되었습니다.", Toast.LENGTH_SHORT).show()
+            setStatus("자막 싱크가 0.0초로 초기화되었습니다.")
         }
 
         val cookieManager = CookieManager.getInstance()
@@ -236,10 +290,12 @@ class MainActivity : AppCompatActivity() {
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
 
-                if (lowerUrl.contains(".vtt") || lowerUrl.contains(".srt") || lowerUrl.contains(".ass")) {
+                if (isLikelySubtitleUrl(url) && !lowerUrl.startsWith("blob:")) {
                     synchronized(detectedSubtitleUrls) {
                         detectedSubtitleUrls.add(url)
                     }
+                    runOnUiThread { updateDetectedCountLabel() }
+
                     if (activeCues.isNotEmpty()) {
                         return WebResourceResponse("text/vtt", "UTF-8", ByteArrayInputStream("WEBVTT\n\n".toByteArray()))
                     }
@@ -279,6 +335,7 @@ class MainActivity : AppCompatActivity() {
 
                 tvNativeSubtitle.bringToFront()
                 findViewById<View>(R.id.controlOverlay).bringToFront()
+                menuContainer.bringToFront()
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 hideSystemUI()
@@ -295,6 +352,7 @@ class MainActivity : AppCompatActivity() {
 
                 tvNativeSubtitle.bringToFront()
                 findViewById<View>(R.id.controlOverlay).bringToFront()
+                menuContainer.bringToFront()
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 showSystemUI()
@@ -320,8 +378,19 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://reanime.cz/")
     }
 
+    private fun openMenu() {
+        updateDetectedCountLabel()
+        menuContainer.visibility = View.VISIBLE
+        menuContainer.bringToFront()
+        btnToggleMenu.text = "×"
+    }
+
+    private fun closeMenu() {
+        menuContainer.visibility = View.GONE
+        btnToggleMenu.text = "+"
+    }
+
     private fun adjustSync(deltaSec: Double) {
-        // 부동소수점 오차 방지를 위해 소수점 첫째 자리로 반올림
         val raw = syncOffsetSec + deltaSec
         syncOffsetSec = (raw * 10.0).roundToLong() / 10.0
         updateSyncLabel()
@@ -329,14 +398,74 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSyncLabel() {
         val sign = if (syncOffsetSec > 0) "+" else ""
-        tvSyncOffset.text = String.format(Locale.US, "싱크: %s%.1fs (초기화)", sign, syncOffsetSec)
+        tvSyncOffset.text = String.format(Locale.US, "싱크: %s%.1fs (터치 시 초기화)", sign, syncOffsetSec)
     }
 
+    /**
+     * 모든 프레임(메인 + 외부 iframe) 시작 시점에 주입:
+     * 1) fetch() / XHR 응답을 가로채어 브라우저가 내려받은 .vtt/.ass/.srt 자막 원문 자체를 캡처
+     * 2) 비디오 재생 시간 및 플레이어 박스 좌표 보고
+     * 3) 한글 자막 적용 시 기존 영자막 숨김
+     */
     private fun registerUniversalIframeScript() {
         val universalJs = """
             (function() {
                 window.__reanimeHideSub = false;
                 window.__reanimeAutoClickedOff = false;
+
+                function sendCapturedSubtitle(label, text) {
+                    if (!text || typeof text !== 'string') return;
+                    if (text.indexOf('-->') === -1 && text.indexOf('Dialogue:') === -1) return;
+                    if (window.AndroidBridge) {
+                        window.AndroidBridge.onRawSubtitleCaptured(label, text);
+                    } else if (window.top) {
+                        window.top.postMessage({ __reanimeRawSub: { label: label, text: text } }, '*');
+                    }
+                }
+
+                // 브라우저 fetch() 후킹: 브라우저 세션/Referer 그대로 받아온 자막 원문 캡처
+                if (!window.__reanimeFetchHooked && window.fetch) {
+                    window.__reanimeFetchHooked = true;
+                    const origFetch = window.fetch;
+                    window.fetch = function() {
+                        const reqUrl = (typeof arguments[0] === 'string') ? arguments[0] : (arguments[0] && arguments[0].url ? arguments[0].url : '');
+                        return origFetch.apply(this, arguments).then(function(resp) {
+                            try {
+                                const lower = reqUrl.toLowerCase();
+                                if (lower.indexOf('.vtt') !== -1 || lower.indexOf('.srt') !== -1 || lower.indexOf('.ass') !== -1 || lower.indexOf('sub') !== -1) {
+                                    const fileName = reqUrl.split('/').pop().split('?')[0] || '자막 트랙';
+                                    resp.clone().text().then(function(txt) {
+                                        sendCapturedSubtitle(fileName, txt);
+                                    }).catch(function(){});
+                                }
+                            } catch(e) {}
+                            return resp;
+                        });
+                    };
+                }
+
+                // XHR 후킹
+                if (!window.__reanimeXhrHooked && window.XMLHttpRequest) {
+                    window.__reanimeXhrHooked = true;
+                    const origOpen = XMLHttpRequest.prototype.open;
+                    const origSend = XMLHttpRequest.prototype.send;
+                    XMLHttpRequest.prototype.open = function(method, url) {
+                        this.__reanimeUrl = String(url || '');
+                        return origOpen.apply(this, arguments);
+                    };
+                    XMLHttpRequest.prototype.send = function() {
+                        this.addEventListener('load', function() {
+                            try {
+                                const u = (this.__reanimeUrl || '').toLowerCase();
+                                if (typeof this.responseText === 'string' && (u.indexOf('.vtt') !== -1 || u.indexOf('.srt') !== -1 || u.indexOf('.ass') !== -1 || u.indexOf('sub') !== -1)) {
+                                    const fileName = this.__reanimeUrl.split('/').pop().split('?')[0] || '자막 트랙';
+                                    sendCapturedSubtitle(fileName, this.responseText);
+                                }
+                            } catch(e) {}
+                        });
+                        return origSend.apply(this, arguments);
+                    };
+                }
 
                 const hideCssText = `
                     video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; text-shadow: none !important; }
@@ -417,6 +546,12 @@ class MainActivity : AppCompatActivity() {
                             }
                             if (e.data.__reanimeSubUrl && window.AndroidBridge) {
                                 window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
+                            }
+                            if (e.data.__reanimeRawSub && window.AndroidBridge) {
+                                window.AndroidBridge.onRawSubtitleCaptured(
+                                    String(e.data.__reanimeRawSub.label || ''),
+                                    String(e.data.__reanimeRawSub.text || '')
+                                );
                             }
                             if (e.data.__reanimeRequestHideState && window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
                                 window.__reanimeHideSub = true;
@@ -565,7 +700,6 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     val now = latestVideoTimeSec
                     if (now >= 0) {
-                        // +offset이면 자막이 더 일찍 나오고, -offset이면 자막이 더 늦게 나오도록 보정
                         val targetTime = now + syncOffsetSec
                         val matched = cues.filter { targetTime >= it.startSec && targetTime <= it.endSec }
                         if (matched.isNotEmpty()) {
@@ -579,6 +713,9 @@ class MainActivity : AppCompatActivity() {
                             updateSubtitlePositionAndSize(customView != null)
                             tvNativeSubtitle.bringToFront()
                             findViewById<View>(R.id.controlOverlay).bringToFront()
+                            if (menuContainer.visibility == View.VISIBLE) {
+                                menuContainer.bringToFront()
+                            }
                         } else if (tvNativeSubtitle.visibility != View.GONE) {
                             tvNativeSubtitle.visibility = View.GONE
                         }
@@ -587,11 +724,6 @@ class MainActivity : AppCompatActivity() {
                 delay(100)
             }
         }
-    }
-
-    private fun closeMenu() {
-        menuContainer.visibility = View.GONE
-        btnToggleMenu.text = "+"
     }
 
     private fun getSavedApiKey(): String {
@@ -616,15 +748,15 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("Google Gemini API 키 설정")
-            .setMessage("Google AI Studio(aistudio.google.com)에서 발급받은 무료 API 키(AIza...)를 붙여넣으세요.")
+            .setMessage("Google AI Studio(aistudio.google.com)에서 발급받은 API 키(AIza...)를 붙여넣으세요.")
             .setView(input)
             .setPositiveButton("저장") { _, _ ->
                 val entered = input.text.toString().replace("\\s".toRegex(), "")
                 saveApiKey(entered)
                 if (entered.isNotEmpty()) {
-                    Toast.makeText(this, "Gemini API 키가 저장되었습니다.", Toast.LENGTH_SHORT).show()
+                    setStatus("Gemini API 키가 저장되었습니다.")
                 } else {
-                    Toast.makeText(this, "API 키가 삭제되었습니다.", Toast.LENGTH_SHORT).show()
+                    setStatus("API 키가 삭제되었습니다.")
                 }
             }
             .setNegativeButton("취소", null)
@@ -632,96 +764,95 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun detectAllSubtitlesAndPrompt() {
-        val scanJs = """
-            (function() {
-                const tracks = [];
-                document.querySelectorAll('video track').forEach((t, idx) => {
-                    if (t.src) {
-                        tracks.push({
-                            label: (t.label || t.srclang || ('자막 트랙 ' + (idx + 1))),
-                            src: t.src
-                        });
-                    }
-                });
-                return JSON.stringify(tracks);
-            })();
-        """.trimIndent()
+        val labels = mutableListOf<String>()
+        val isCapturedList = mutableListOf<Boolean>()
+        val payloads = mutableListOf<String>()
 
-        webView.evaluateJavascript(scanJs) { rawResult ->
-            try {
-                val jsonStr = JSONObject("{\"v\":$rawResult}").getString("v")
-                val tracksArr = JSONArray(jsonStr)
+        // 1순위: 브라우저 fetch/XHR에서 원문 그대로 캡처된 자막
+        synchronized(capturedSubBodies) {
+            for ((label, rawText) in capturedSubBodies) {
+                labels.add("자막(원문 캡처): $label")
+                isCapturedList.add(true)
+                payloads.add(rawText)
+            }
+        }
 
-                val labels = mutableListOf<String>()
-                val urls = mutableListOf<String>()
-
-                for (i in 0 until tracksArr.length()) {
-                    val item = tracksArr.getJSONObject(i)
-                    val src = item.getString("src")
-                    if (!urls.contains(src)) {
-                        labels.add("자막: ${item.getString("label")}")
-                        urls.add(src)
-                    }
+        // 2순위: 네트워크 요청에서 감지된 자막 URL
+        synchronized(detectedSubtitleUrls) {
+            for (u in detectedSubtitleUrls) {
+                val fileName = u.substringAfterLast('/').substringBefore('?')
+                if (labels.none { it.contains(fileName) }) {
+                    labels.add("자막 URL: $fileName")
+                    isCapturedList.add(false)
+                    payloads.add(u)
                 }
+            }
+        }
 
-                synchronized(detectedSubtitleUrls) {
-                    for (u in detectedSubtitleUrls) {
-                        if (!urls.contains(u)) {
-                            val fileName = u.substringAfterLast('/').substringBefore('?')
-                            labels.add("감지된 자막: $fileName")
-                            urls.add(u)
+        when {
+            payloads.isEmpty() -> {
+                setStatus("감지된 자막 없음 — 영상 재생 후 CC를 켜거나 파일을 첨부하세요.")
+                Toast.makeText(
+                    this,
+                    "자막이 감지되지 않았습니다. 영상을 재생하고 플레이어 자막(CC)을 한 번 켠 뒤 다시 눌러주세요.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            payloads.size == 1 -> {
+                if (isCapturedList[0]) {
+                    prepareRawTextAndTranslate(payloads[0])
+                } else {
+                    downloadSubtitleAndTranslate(payloads[0])
+                }
+            }
+            else -> {
+                AlertDialog.Builder(this)
+                    .setTitle("한국어로 번역할 원본 자막 선택")
+                    .setItems(labels.toTypedArray()) { _, which ->
+                        if (isCapturedList[which]) {
+                            prepareRawTextAndTranslate(payloads[which])
+                        } else {
+                            downloadSubtitleAndTranslate(payloads[which])
                         }
                     }
-                }
-
-                when {
-                    urls.isEmpty() -> {
-                        Toast.makeText(
-                            this,
-                            "자막이 감지되지 않았습니다. 영상 재생 후 플레이어 자막(CC)을 한 번 켜거나 .ASS/.SRT 파일을 첨부해 주세요.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    urls.size == 1 -> {
-                        downloadSubtitleAndTranslate(urls[0])
-                    }
-                    else -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("한국어로 번역할 원본 자막 선택")
-                            .setItems(labels.toTypedArray()) { _, which ->
-                                downloadSubtitleAndTranslate(urls[which])
-                            }
-                            .setNegativeButton("취소", null)
-                            .show()
-                    }
-                }
-            } catch (e: Exception) {
-                Toast.makeText(this, "자막 탐색 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+                    .setNegativeButton("취소", null)
+                    .show()
             }
         }
     }
 
+    private fun prepareRawTextAndTranslate(rawSub: String) {
+        val assConverted = if (rawSub.contains("Dialogue:", ignoreCase = true)) rawSub else convertVttOrSrtToAss(rawSub)
+        if (!assConverted.contains("Dialogue:")) {
+            setStatus("오류: 자막 대사(Dialogue)가 비어 있습니다.")
+            return
+        }
+        rawAssContent = assConverted
+        translateAssWithGemini(assConverted)
+    }
+
     private fun downloadSubtitleAndTranslate(subUrl: String) {
-        Toast.makeText(this, "자막 다운로드 중...", Toast.LENGTH_SHORT).show()
+        setStatus("원본 자막 다운로드 중...")
         scope.launch(Dispatchers.IO) {
             try {
-                val req = Request.Builder().url(subUrl).build()
-                val rawSub = httpClient.newCall(req).execute().use { it.body?.string() ?: "" }
-                val assConverted = if (rawSub.contains("Dialogue:", ignoreCase = true)) rawSub else convertVttOrSrtToAss(rawSub)
-                if (!assConverted.contains("Dialogue:")) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "선택한 항목에 자막 대사가 없습니다. .ass 또는 .vtt 자막 항목을 선택해 주세요.", Toast.LENGTH_LONG).show()
-                    }
-                    return@launch
+                // Referer와 User-Agent를 포함하여 CDN 차단 우회
+                val req = Request.Builder()
+                    .url(subUrl)
+                    .addHeader("Referer", "https://reanime.cz/")
+                    .addHeader("Origin", "https://reanime.cz")
+                    .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                    .build()
+
+                val rawSub = httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("자막 다운로드 HTTP ${resp.code}")
+                    resp.body?.string() ?: ""
                 }
-                rawAssContent = assConverted
+
                 withContext(Dispatchers.Main) {
-                    translateAssWithGemini(assConverted)
+                    prepareRawTextAndTranslate(rawSub)
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "자막 다운로드 실패: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
+                setStatus("자막 다운로드 실패: ${e.message}")
             }
         }
     }
@@ -810,7 +941,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        Toast.makeText(this, "한국어 자막 번역 중...", Toast.LENGTH_SHORT).show()
+        isTranslating = true
+        setStatus("AI 번역 준비 중...")
 
         scope.launch(Dispatchers.IO) {
             try {
@@ -830,27 +962,30 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (originalTexts.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "번역할 자막 대사를 찾지 못했습니다.", Toast.LENGTH_SHORT).show()
-                    }
+                    setStatus("번역할 자막 대사가 없습니다.")
+                    isTranslating = false
                     return@launch
                 }
 
                 val systemPrompt = """
-                    You are a professional anime subtitle translator translating from ANY source language (English, Japanese, Chinese, Spanish, etc.) into natural Korean.
-                    Follow these strict rules:
-                    1. Faithful yet natural dialogue: Translate the original meaning accurately without excessive paraphrasing, using natural Korean conversational tone (구어체) fitting the character's context and relationship.
-                    2. East Asian Name Order: For Japanese or Korean character names written in Western order (Given Name + Family Name), convert them to Family Name + Given Name order (e.g., "Tanjiro Kamado" -> "카마도 탄지로", "Satoru Gojo" -> "고죠 사토루"). Preserve honorifics naturally when appropriate (e.g., -san -> ~씨, -kun -> ~군, -chan -> ~짱, senpai -> 선배).
-                    3. Formatting: Keep ASS tags such as {\i1} or \N intact.
+                    You are a professional anime subtitle translator translating from ANY source language into natural Korean.
+                    Rules:
+                    1. Translate accurately into natural Korean conversational tone (구어체) matching character context.
+                    2. Convert Japanese/Korean names in Western order (Given + Family) to Family + Given order (e.g., "Tanjiro Kamado" -> "카마도 탄지로").
+                    3. Keep ASS tags like {\i1} or \N intact.
                     4. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
                 """.trimIndent()
 
                 val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
 
-                val chunkSize = 120
-                for (startIdx in originalTexts.indices step chunkSize) {
+                val chunkSize = 100
+                val totalChunks = (originalTexts.size + chunkSize - 1) / chunkSize
+
+                for ((chunkIdx, startIdx) in (originalTexts.indices step chunkSize).withIndex()) {
                     val endIdx = minOf(startIdx + chunkSize, originalTexts.size)
                     val batch = originalTexts.subList(startIdx, endIdx)
+
+                    setStatus("AI 번역 중... (${chunkIdx + 1}/$totalChunks 구간, 총 ${originalTexts.size}줄)")
 
                     val requestJson = JSONObject().apply {
                         put("systemInstruction", JSONObject().apply {
@@ -869,6 +1004,7 @@ class MainActivity : AppCompatActivity() {
                         put("generationConfig", JSONObject().apply {
                             put("temperature", 0.2)
                             put("responseMimeType", "application/json")
+                            put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                         })
                     }
 
@@ -912,18 +1048,22 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (endIdx < originalTexts.size) {
-                        delay(4000)
+                        delay(2000)
                     }
                 }
 
                 rawAssContent = lines.joinToString("\n")
+                setStatus("한국어 번역 완료! (총 ${originalTexts.size}줄)")
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "한국어 자막 번역 완료! (총 ${originalTexts.size}줄)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
+                setStatus("번역 실패: ${e.message}")
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@MainActivity, "번역 오류: ${e.message}", Toast.LENGTH_LONG).show()
                 }
+            } finally {
+                isTranslating = false
             }
         }
     }
@@ -943,9 +1083,7 @@ class MainActivity : AppCompatActivity() {
                 lastError = "HTTP ${resp.code}: $apiErrMsg"
 
                 if (resp.code == 429 && attempt < 3) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "무료 한도 대기로 15초 후 자동 재시도합니다... ($attempt/3)", Toast.LENGTH_SHORT).show()
-                    }
+                    setStatus("무료 한도 대기로 15초 후 자동 재시도... ($attempt/3)")
                     delay(15000)
                 } else {
                     throw Exception(lastError)
