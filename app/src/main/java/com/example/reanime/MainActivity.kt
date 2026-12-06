@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
+    private val searchTitleCache = mutableMapOf<String, String>()
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val httpClient = OkHttpClient.Builder()
@@ -148,7 +149,6 @@ class MainActivity : AppCompatActivity() {
             isPlayerVisibleOnPage = visible
             playerTopCssPx = topCssPx
             playerBottomCssPx = bottomCssPx
-            // JS 스크롤/프레임 보고 즉시 메인 스레드에서 GPU 좌표(translationY) 갱신
             runOnUiThread {
                 updateSubtitlePositionInstant(customView != null)
             }
@@ -183,6 +183,139 @@ class MainActivity : AppCompatActivity() {
         fun hasCustomSubtitle(): Boolean {
             return activeCues.isNotEmpty()
         }
+
+        // 한글 애니 제목 검색 요청 처리
+        @JavascriptInterface
+        fun onKoreanSearchQuery(koreanQuery: String) {
+            val trimmed = koreanQuery.trim()
+            if (trimmed.isEmpty()) return
+            runOnUiThread {
+                translateAnimeTitleAndSearch(trimmed)
+            }
+        }
+    }
+
+    private fun translateAnimeTitleAndSearch(koreanQuery: String) {
+        val cached = searchTitleCache[koreanQuery]
+        if (!cached.isNullOrBlank()) {
+            applyTranslatedSearchToWeb(cached)
+            return
+        }
+
+        val apiKey = getSavedApiKey()
+        if (apiKey.isBlank()) {
+            Toast.makeText(this, "한글 검색 변환을 위해 먼저 + 버튼에서 Gemini API 키를 등록해 주세요.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        Toast.makeText(this, "'$koreanQuery' 영문 애니 제목 변환 검색 중...", Toast.LENGTH_SHORT).show()
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val prompt = """
+                    Convert this Korean anime title (or partial title) into its exact official English or Romaji title used on anime streaming sites (like MyAnimeList / AniList / Reanime).
+                    Rules:
+                    - Output ONLY the single best search title string, nothing else.
+                    - Do not include quotes, explanations, or markdown.
+                    - Example: "장송의 프리렌" -> "Frieren: Beyond Journey's End"
+                    - Example: "귀멸의 칼날" -> "Demon Slayer: Kimetsu no Yaiba"
+                    - Example: "주술회전" -> "Jujutsu Kaisen"
+                    Korean query: $koreanQuery
+                """.trimIndent()
+
+                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
+                val requestJson = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().put("text", prompt))
+                            })
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        put("temperature", 0.1)
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    })
+                }
+
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .addHeader("x-goog-api-key", apiKey)
+                    .addHeader("Content-Type", "application/json")
+                    .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                val respStr = httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string() ?: ""
+                    if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                    body
+                }
+
+                val translatedTitle = JSONObject(respStr)
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+                    .trim()
+                    .removeSurrounding("\"")
+                    .lineSequence()
+                    .firstOrNull()
+                    ?.trim() ?: ""
+
+                if (translatedTitle.isNotEmpty()) {
+                    searchTitleCache[koreanQuery] = translatedTitle
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "검색 변환: $translatedTitle", Toast.LENGTH_SHORT).show()
+                        applyTranslatedSearchToWeb(translatedTitle)
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "한글 제목 변환 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun applyTranslatedSearchToWeb(englishTitle: String) {
+        val escaped = JSONObject.quote(englishTitle)
+        val js = """
+            (function() {
+                const title = $escaped;
+                const inputs = Array.from(document.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="Search" i], input[placeholder*="검색" i]'));
+                let targetInput = inputs.find(el => el.offsetParent !== null && (el.value && /[가-힣]/.test(el.value)))
+                               || inputs.find(el => el.offsetParent !== null);
+                if (targetInput) {
+                    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                    if (nativeSetter) {
+                        nativeSetter.call(targetInput, title);
+                    } else {
+                        targetInput.value = title;
+                    }
+                    targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    targetInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+                    const form = targetInput.closest('form');
+                    if (form) {
+                        const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button');
+                        if (submitBtn) {
+                            submitBtn.click();
+                        } else {
+                            form.submit();
+                        }
+                    } else {
+                        targetInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                        targetInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                    }
+                } else {
+                    window.location.href = 'https://reanime.cz/search?keyword=' + encodeURIComponent(title);
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun isLikelySubtitleUrl(url: String): Boolean {
@@ -274,7 +407,6 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
         registerUniversalIframeScript()
 
-        // 안드로이드 네이티브 스크롤 발생 시에도 즉시 자막 좌표 동기화
         webView.setOnScrollChangeListener { _, _, _, _, _ ->
             if (customView == null && activeCues.isNotEmpty()) {
                 updateSubtitlePositionInstant(false)
@@ -675,7 +807,58 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (window === window.top) {
-                    // 스크롤·터치·리사이즈 및 매 화면 프레임(60fps)마다 즉시 플레이어 위치 보고
+                    // 한글 검색어 감지 및 가로채기 (엔터키, 폼 제출, 검색 버튼 클릭)
+                    let lastKoreanSearchTs = 0;
+                    function tryInterceptKoreanSearch(rawVal, eventToCancel) {
+                        if (!rawVal || !/[가-힣]/.test(rawVal)) return false;
+                        const now = Date.now();
+                        if (now - lastKoreanSearchTs < 1200) {
+                            if (eventToCancel) {
+                                eventToCancel.preventDefault();
+                                eventToCancel.stopPropagation();
+                            }
+                            return true;
+                        }
+                        lastKoreanSearchTs = now;
+                        if (eventToCancel) {
+                            eventToCancel.preventDefault();
+                            eventToCancel.stopPropagation();
+                        }
+                        if (window.AndroidBridge) {
+                            window.AndroidBridge.onKoreanSearchQuery(rawVal.trim());
+                        }
+                        return true;
+                    }
+
+                    document.addEventListener('submit', function(e) {
+                        const form = e.target;
+                        if (form && form.querySelectorAll) {
+                            const inp = form.querySelector('input[type="search"], input[type="text"], input');
+                            if (inp && tryInterceptKoreanSearch(inp.value, e)) return;
+                        }
+                    }, true);
+
+                    document.addEventListener('keydown', function(e) {
+                        if (e.key === 'Enter' || e.keyCode === 13) {
+                            const el = e.target;
+                            if (el && el.tagName === 'INPUT') {
+                                tryInterceptKoreanSearch(el.value, e);
+                            }
+                        }
+                    }, true);
+
+                    document.addEventListener('click', function(e) {
+                        const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"], a') : null;
+                        if (!btn) return;
+                        const container = btn.closest('form, header, nav, [class*="search" i], [id*="search" i]');
+                        if (container) {
+                            const inp = container.querySelector('input[type="search"], input[type="text"], input');
+                            if (inp && inp.value && /[가-힣]/.test(inp.value)) {
+                                tryInterceptKoreanSearch(inp.value, e);
+                            }
+                        }
+                    }, true);
+
                     window.addEventListener('scroll', reportPlayerRectFast, { passive: true, capture: true });
                     window.addEventListener('touchmove', reportPlayerRectFast, { passive: true });
                     window.addEventListener('resize', reportPlayerRectFast, { passive: true });
@@ -791,7 +974,6 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
-    // 레이아웃 재계산(requestLayout) 없이 GPU 가속 translationY로 1프레임 지연 없이 즉시 이동
     private fun updateSubtitlePositionInstant(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
 
@@ -830,7 +1012,6 @@ class MainActivity : AppCompatActivity() {
             220f * density
         }
 
-        // 플레이어가 화면 위쪽으로 밀려 올라갈 때 자막이 플레이어 상단 밖으로 삐져나가지 않도록 클램핑
         val minTopBound = (playerTopPx + 4f * density).coerceAtLeast(0f)
         tvNativeSubtitle.translationY = targetY.coerceAtLeast(minTopBound)
     }
