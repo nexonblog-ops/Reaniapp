@@ -73,8 +73,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastTimeReportMs: Long = 0L
     @Volatile private var isPlayerVisibleOnPage: Boolean = false
     @Volatile private var syncOffsetSec: Double = 0.0
+    @Volatile private var playerTopCssPx: Float = -1f
     @Volatile private var playerBottomCssPx: Float = -1f
     @Volatile private var isTranslating: Boolean = false
+    private var lastLayoutFullscreenMode: Boolean? = null
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
@@ -142,9 +144,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun onPlayerRect(visible: Boolean, bottomCssPx: Float) {
+        fun onPlayerRect(visible: Boolean, topCssPx: Float, bottomCssPx: Float) {
             isPlayerVisibleOnPage = visible
+            playerTopCssPx = topCssPx
             playerBottomCssPx = bottomCssPx
+            // JS 스크롤/프레임 보고 즉시 메인 스레드에서 GPU 좌표(translationY) 갱신
+            runOnUiThread {
+                updateSubtitlePositionInstant(customView != null)
+            }
         }
 
         @JavascriptInterface
@@ -266,6 +273,13 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
         registerUniversalIframeScript()
+
+        // 안드로이드 네이티브 스크롤 발생 시에도 즉시 자막 좌표 동기화
+        webView.setOnScrollChangeListener { _, _, _, _, _ ->
+            if (customView == null && activeCues.isNotEmpty()) {
+                updateSubtitlePositionInstant(false)
+            }
+        }
 
         btnToggleMenu.setOnClickListener {
             if (menuContainer.visibility == View.VISIBLE) {
@@ -407,6 +421,7 @@ class MainActivity : AppCompatActivity() {
                 fullscreenContainer.visibility = View.VISIBLE
                 fullscreenContainer.addView(view)
 
+                updateSubtitlePositionInstant(true)
                 tvNativeSubtitle.bringToFront()
                 controlOverlay.bringToFront()
                 menuContainer.bringToFront()
@@ -424,6 +439,7 @@ class MainActivity : AppCompatActivity() {
                 customView = null
                 customViewCallback?.onCustomViewHidden()
 
+                updateSubtitlePositionInstant(false)
                 tvNativeSubtitle.bringToFront()
                 controlOverlay.bringToFront()
                 menuContainer.bringToFront()
@@ -457,7 +473,6 @@ class MainActivity : AppCompatActivity() {
         updateDetectedCountLabel()
         menuContainer.visibility = View.VISIBLE
         menuContainer.bringToFront()
-        // 패널이 열리면 하단 + 버튼은 잠시 숨기고 패널 내 '닫기 ✕'로 닫도록 정리
         controlOverlay.visibility = View.GONE
     }
 
@@ -611,7 +626,66 @@ class MainActivity : AppCompatActivity() {
                     } catch(e) {}
                 }
 
+                let cachedPlayerEl = null;
+                let lastReportedTop = -9999;
+                let lastReportedBottom = -9999;
+                let lastReportedVisible = false;
+
+                function reportPlayerRectFast() {
+                    if (window !== window.top || !window.AndroidBridge) return;
+                    try {
+                        if (!cachedPlayerEl || !document.contains(cachedPlayerEl)) {
+                            cachedPlayerEl = null;
+                            const iframes = document.querySelectorAll('iframe');
+                            for (let i = 0; i < iframes.length; i++) {
+                                const r = iframes[i].getBoundingClientRect();
+                                if (r.width > 200 && r.height > 120) {
+                                    cachedPlayerEl = iframes[i];
+                                    break;
+                                }
+                            }
+                            if (!cachedPlayerEl) {
+                                const v = document.querySelector('video');
+                                if (v) cachedPlayerEl = v;
+                            }
+                        }
+
+                        if (cachedPlayerEl) {
+                            const rect = cachedPlayerEl.getBoundingClientRect();
+                            if (rect.width < 100 || rect.height < 80) {
+                                cachedPlayerEl = null;
+                                if (lastReportedVisible) {
+                                    lastReportedVisible = false;
+                                    window.AndroidBridge.onPlayerRect(false, -1, -1);
+                                }
+                                return;
+                            }
+                            const isVisible = rect.bottom > 45 && rect.top < window.innerHeight;
+                            if (isVisible !== lastReportedVisible || Math.abs(rect.bottom - lastReportedBottom) > 0.3) {
+                                lastReportedVisible = isVisible;
+                                lastReportedTop = rect.top;
+                                lastReportedBottom = rect.bottom;
+                                window.AndroidBridge.onPlayerRect(isVisible, rect.top, rect.bottom);
+                            }
+                        } else if (lastReportedVisible) {
+                            lastReportedVisible = false;
+                            window.AndroidBridge.onPlayerRect(false, -1, -1);
+                        }
+                    } catch(e) {}
+                }
+
                 if (window === window.top) {
+                    // 스크롤·터치·리사이즈 및 매 화면 프레임(60fps)마다 즉시 플레이어 위치 보고
+                    window.addEventListener('scroll', reportPlayerRectFast, { passive: true, capture: true });
+                    window.addEventListener('touchmove', reportPlayerRectFast, { passive: true });
+                    window.addEventListener('resize', reportPlayerRectFast, { passive: true });
+
+                    function rafLoop() {
+                        reportPlayerRectFast();
+                        requestAnimationFrame(rafLoop);
+                    }
+                    requestAnimationFrame(rafLoop);
+
                     window.addEventListener('message', function(e) {
                         try {
                             if (!e.data) return;
@@ -647,33 +721,10 @@ class MainActivity : AppCompatActivity() {
                 setInterval(function() {
                     try {
                         if (window === window.top) {
-                            let targetEl = null;
-                            const iframes = document.querySelectorAll('iframe');
-                            for (let i = 0; i < iframes.length; i++) {
-                                const r = iframes[i].getBoundingClientRect();
-                                if (r.width > 200 && r.height > 120) {
-                                    targetEl = iframes[i];
-                                    break;
-                                }
-                            }
-                            if (!targetEl) {
-                                const v = document.querySelector('video');
-                                if (v) targetEl = v;
-                            }
-                            if (window.AndroidBridge) {
-                                if (targetEl) {
-                                    const rect = targetEl.getBoundingClientRect();
-                                    const isVisible = rect.bottom > 40 && rect.top < window.innerHeight;
-                                    window.AndroidBridge.onPlayerRect(isVisible, rect.bottom);
-                                } else {
-                                    window.AndroidBridge.onPlayerRect(false, -1);
-                                }
-                            }
-
                             if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
                                 window.__reanimeHideSub = true;
                                 applyHideSubtitlesInCurrentFrame();
-                                iframes.forEach(function(f) {
+                                document.querySelectorAll('iframe').forEach(function(f) {
                                     try { f.contentWindow.postMessage({ __reanimeSetHideSub: true }, '*'); } catch(e) {}
                                 });
                             }
@@ -740,32 +791,48 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
-    private fun updateSubtitlePositionAndSize(isFullscreen: Boolean) {
-        val lp = tvNativeSubtitle.layoutParams as FrameLayout.LayoutParams
+    // 레이아웃 재계산(requestLayout) 없이 GPU 가속 translationY로 1프레임 지연 없이 즉시 이동
+    private fun updateSubtitlePositionInstant(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
 
-        if (isFullscreen) {
-            lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            lp.topMargin = 0
-            lp.bottomMargin = (18 * density).toInt()
-            tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-        } else {
-            val scale = webView.scale.takeIf { it > 0f } ?: density
-            val playerBottomPx = (playerBottomCssPx * scale).toInt()
-            val insetPx = (12 * density).toInt()
-
-            if (playerBottomPx > (80 * density).toInt()) {
-                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                lp.bottomMargin = 0
-                val textHeight = tvNativeSubtitle.height.takeIf { it > 0 } ?: (36 * density).toInt()
-                lp.topMargin = (playerBottomPx - textHeight - insetPx).coerceAtLeast(0)
+        if (lastLayoutFullscreenMode != isFullscreen) {
+            lastLayoutFullscreenMode = isFullscreen
+            val lp = tvNativeSubtitle.layoutParams as FrameLayout.LayoutParams
+            if (isFullscreen) {
+                lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                lp.topMargin = 0
+                lp.bottomMargin = (18 * density).toInt()
+                tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                tvNativeSubtitle.translationY = 0f
             } else {
                 lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                lp.topMargin = (220 * density).toInt()
+                lp.topMargin = 0
+                lp.bottomMargin = 0
+                tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             }
-            tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            tvNativeSubtitle.layoutParams = lp
         }
-        tvNativeSubtitle.layoutParams = lp
+
+        if (isFullscreen) {
+            tvNativeSubtitle.translationY = 0f
+            return
+        }
+
+        val scale = webView.scale.takeIf { it > 0f } ?: density
+        val playerTopPx = playerTopCssPx * scale
+        val playerBottomPx = playerBottomCssPx * scale
+        val insetPx = 12f * density
+        val textHeight = if (tvNativeSubtitle.height > 0) tvNativeSubtitle.height.toFloat() else (36f * density)
+
+        val targetY = if (playerBottomPx > 45f * density) {
+            playerBottomPx - textHeight - insetPx
+        } else {
+            220f * density
+        }
+
+        // 플레이어가 화면 위쪽으로 밀려 올라갈 때 자막이 플레이어 상단 밖으로 삐져나가지 않도록 클램핑
+        val minTopBound = (playerTopPx + 4f * density).coerceAtLeast(0f)
+        tvNativeSubtitle.translationY = targetY.coerceAtLeast(minTopBound)
     }
 
     private fun startNativeSubtitleRenderLoop() {
@@ -792,7 +859,7 @@ class MainActivity : AppCompatActivity() {
                             if (tvNativeSubtitle.visibility != View.VISIBLE) {
                                 tvNativeSubtitle.visibility = View.VISIBLE
                             }
-                            updateSubtitlePositionAndSize(isFullscreen)
+                            updateSubtitlePositionInstant(isFullscreen)
                             tvNativeSubtitle.bringToFront()
                             if (controlOverlay.visibility == View.VISIBLE) {
                                 controlOverlay.bringToFront()
@@ -805,7 +872,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                delay(100)
+                delay(50)
             }
         }
     }
