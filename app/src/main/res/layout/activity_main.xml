@@ -16,46 +16,71 @@
         android:background="#000000"
         android:visibility="gone" />
 
+    <!-- 우측 상단 접이식 컨트롤 영역 -->
     <LinearLayout
         android:id="@+id/controlOverlay"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|end"
-        android:layout_margin="12dp"
-        android:alpha="0.78"
-        android:orientation="horizontal">
+        android:layout_marginTop="54dp"
+        android:layout_marginEnd="12dp"
+        android:gravity="end"
+        android:orientation="vertical">
 
         <Button
-            android:id="@+id/btnApiKey"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:layout_marginEnd="6dp"
-            android:backgroundTint="#333333"
-            android:paddingHorizontal="10dp"
-            android:text="API 키"
+            android:id="@+id/btnToggleMenu"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:alpha="0.72"
+            android:backgroundTint="#1E1E1E"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:padding="0dp"
+            android:text="+"
             android:textColor="#D4FF00"
-            android:textSize="12sp" />
+            android:textSize="20sp"
+            android:textStyle="bold" />
 
-        <Button
-            android:id="@+id/btnLoadAss"
+        <LinearLayout
+            android:id="@+id/menuContainer"
             android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:layout_marginEnd="6dp"
-            android:backgroundTint="#222222"
-            android:paddingHorizontal="10dp"
-            android:text=".ASS 첨부"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp" />
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:alpha="0.92"
+            android:background="#181818"
+            android:orientation="vertical"
+            android:padding="6dp"
+            android:visibility="gone">
 
-        <Button
-            android:id="@+id/btnAiTranslate"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:backgroundTint="#1E62D0"
-            android:paddingHorizontal="10dp"
-            android:text="AI 번역"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp" />
+            <Button
+                android:id="@+id/btnAiTranslate"
+                android:layout_width="96dp"
+                android:layout_height="36dp"
+                android:layout_marginBottom="4dp"
+                android:backgroundTint="#1E62D0"
+                android:text="AI 번역"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnLoadAss"
+                android:layout_width="96dp"
+                android:layout_height="36dp"
+                android:layout_marginBottom="4dp"
+                android:backgroundTint="#2C2C2C"
+                android:text=".ASS 첨부"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnApiKey"
+                android:layout_width="96dp"
+                android:layout_height="36dp"
+                android:backgroundTint="#2C2C2C"
+                android:text="API 키"
+                android:textColor="#D4FF00"
+                android:textSize="12sp" />
+        </LinearLayout>
     </LinearLayout>
 
 </FrameLayout>
