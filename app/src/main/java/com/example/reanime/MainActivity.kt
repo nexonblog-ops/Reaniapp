@@ -1,12 +1,11 @@
 package com.example.reanime
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
-import android.net.Uri
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,7 +25,6 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -47,7 +45,6 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
-import java.util.regex.Pattern
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
@@ -76,7 +73,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var subtitleOverlay: TextView
-    private lateinit var floatingToggleBtn: TextView
+    private lateinit var plusButton: TextView
     private lateinit var controlPanelCard: LinearLayout
 
     private var customVideoView: View? = null
@@ -85,7 +82,7 @@ class MainActivity : AppCompatActivity() {
     private var currentSubEnabled = true
     private var currentApiKey = ""
     private var currentGeminiModel = DEFAULT_GEMINI_MODEL
-    private var currentSubFontSp = 17f
+    private var currentSubFontSp = 18f
     private var currentSubBgAlpha = 0.72f
     private var currentSubOffsetMs = 0
     private var currentSubSpeed = 1.0f
@@ -123,10 +120,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 val estimatedPosMs = lastVideoTimeMs + elapsed + currentSubOffsetMs
                 renderSubtitleAt(estimatedPosMs)
-            } else {
-                hideSubtitleText()
+            } else if (!currentSubEnabled || currentCues.isEmpty()) {
+                if (currentCues.isEmpty()) hideSubtitleText()
             }
-            mainHandler.postDelayed(this, 120L)
+            mainHandler.postDelayed(this, 100L)
         }
     }
 
@@ -184,7 +181,7 @@ class MainActivity : AppCompatActivity() {
                     handleMediaPollResult(raw)
                 }
             }
-            mainHandler.postDelayed(this, 600L)
+            mainHandler.postDelayed(this, 500L)
         }
     }
 
@@ -244,26 +241,26 @@ class MainActivity : AppCompatActivity() {
         }
         rootContainer.addView(subtitleOverlay)
 
-        floatingToggleBtn = TextView(this).apply {
+        plusButton = TextView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(60),
+                dp(60),
                 Gravity.TOP or Gravity.END
             ).apply {
                 topMargin = dp(42)
                 rightMargin = dp(14)
             }
-            text = "메뉴"
+            text = "+"
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            background = createPillBackground(Color.parseColor("#CC181A20"), Color.parseColor("#55FFFFFF"), 16f)
-            elevation = dp(8).toFloat()
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            background = createCircleBackground(Color.parseColor("#D9181A20"), Color.parseColor("#66FFFFFF"))
+            elevation = dp(10).toFloat()
             setOnClickListener {
                 setPanelOpen(!isPanelOpen)
             }
         }
-        rootContainer.addView(floatingToggleBtn)
+        rootContainer.addView(plusButton)
 
         buildControlPanel()
         rootContainer.addView(controlPanelCard)
@@ -273,10 +270,10 @@ class MainActivity : AppCompatActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
             val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            (floatingToggleBtn.layoutParams as FrameLayout.LayoutParams).apply {
+            (plusButton.layoutParams as FrameLayout.LayoutParams).apply {
                 topMargin = sysBars.top + dp(12)
                 rightMargin = sysBars.right + dp(12)
-                floatingToggleBtn.layoutParams = this
+                plusButton.layoutParams = this
             }
             (subtitleOverlay.layoutParams as FrameLayout.LayoutParams).apply {
                 bottomMargin = sysBars.bottom + dp(64)
@@ -296,7 +293,7 @@ class MainActivity : AppCompatActivity() {
         currentSubEnabled = prefs.getBoolean(KEY_SUB_ENABLED, true)
         currentApiKey = prefs.getString(KEY_API_KEY, "") ?: ""
         currentGeminiModel = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
-        currentSubFontSp = prefs.getFloat(KEY_SUB_FONT_SP, 17f).coerceIn(12f, 28f)
+        currentSubFontSp = prefs.getFloat(KEY_SUB_FONT_SP, 18f).coerceIn(12f, 28f)
         currentSubBgAlpha = prefs.getFloat(KEY_SUB_BG_ALPHA, 0.72f).coerceIn(0f, 1f)
         currentSubOffsetMs = prefs.getInt(KEY_SUB_OFFSET_MS, 0).coerceIn(-10000, 10000)
         currentSubSpeed = prefs.getFloat(KEY_SUB_SPEED, 1.0f).coerceIn(0.5f, 2.0f)
@@ -352,7 +349,7 @@ class MainActivity : AppCompatActivity() {
                         FrameLayout.LayoutParams.MATCH_PARENT
                     )
                 )
-                floatingToggleBtn.bringToFront()
+                plusButton.bringToFront()
                 controlPanelCard.bringToFront()
                 subtitleOverlay.bringToFront()
                 setSystemBarsHidden(true)
@@ -665,7 +662,7 @@ class MainActivity : AppCompatActivity() {
 
                 val prompt = """
                     Translate each subtitle item in the JSON array into natural, concise Korean anime subtitles.
-                    Do not leave English words untranslated unless they are proper names or widely used terms.
+                    Translate all English phrases completely into Korean without leaving English words behind.
                     Return ONLY a valid JSON array of strings with the exact same length and order.
                     Input: ${inputArray}
                 """.trimIndent()
@@ -981,7 +978,7 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
             }
 
-            fun makeSyncBtn(label: String, deltaMs: Int): Button {
+            fun makeSyncBtn(label: String, deltaMs: Int?): Button {
                 return Button(context).apply {
                     text = label
                     textSize = 12f
@@ -989,7 +986,11 @@ class MainActivity : AppCompatActivity() {
                         if (deltaMs != -500) leftMargin = dp(6)
                     }
                     setOnClickListener {
-                        currentSubOffsetMs = (currentSubOffsetMs + deltaMs).coerceIn(-10000, 10000)
+                        currentSubOffsetMs = if (deltaMs == null) {
+                            0
+                        } else {
+                            (currentSubOffsetMs + deltaMs).coerceIn(-10000, 10000)
+                        }
                         syncLabel.text = "자막 싱크 오프셋: ${formatOffsetSec(currentSubOffsetMs)}"
                         savePreferences()
                         renderSubtitleAt(lastVideoTimeMs + currentSubOffsetMs)
@@ -1000,7 +1001,7 @@ class MainActivity : AppCompatActivity() {
 
             syncBtnRow.addView(makeSyncBtn("-0.5s", -500))
             syncBtnRow.addView(makeSyncBtn("+0.5s", 500))
-            syncBtnRow.addView(makeSyncBtn("초기화", -currentSubOffsetMs))
+            syncBtnRow.addView(makeSyncBtn("초기화", null))
             addView(syncBtnRow)
 
             val speedLabel = TextView(context).apply {
@@ -1182,8 +1183,10 @@ class MainActivity : AppCompatActivity() {
     private fun setPanelOpen(open: Boolean) {
         isPanelOpen = open
         controlPanelCard.visibility = if (open) View.VISIBLE else View.GONE
+        plusButton.text = if (open) "✕" else "+"
         if (open) {
             controlPanelCard.bringToFront()
+            plusButton.bringToFront()
             resetAutoCloseTimer()
         } else {
             mainHandler.removeCallbacks(autoCloseRunnable)
@@ -1268,11 +1271,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun createSubtitleBackground(alpha: Float): android.graphics.drawable.GradientDrawable {
+    private fun createSubtitleBackground(alpha: Float): GradientDrawable {
         val a = (alpha.coerceIn(0f, 1f) * 255).roundToInt()
-        return android.graphics.drawable.GradientDrawable().apply {
+        return GradientDrawable().apply {
             setColor(Color.argb(a, 10, 12, 16))
             cornerRadius = dp(10).toFloat()
+        }
+    }
+
+    private fun createCircleBackground(fillColor: Int, strokeColor: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fillColor)
+            setStroke(dp(1), strokeColor)
         }
     }
 
@@ -1280,8 +1291,8 @@ class MainActivity : AppCompatActivity() {
         fillColor: Int,
         strokeColor: Int,
         radiusDp: Float
-    ): android.graphics.drawable.GradientDrawable {
-        return android.graphics.drawable.GradientDrawable().apply {
+    ): GradientDrawable {
+        return GradientDrawable().apply {
             setColor(fillColor)
             cornerRadius = dp(radiusDp.roundToInt()).toFloat()
             if (strokeColor != Color.TRANSPARENT) {
