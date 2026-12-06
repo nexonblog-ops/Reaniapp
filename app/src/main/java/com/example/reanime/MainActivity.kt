@@ -184,7 +184,6 @@ class MainActivity : AppCompatActivity() {
             return activeCues.isNotEmpty()
         }
 
-        // 한글 애니 제목 검색 요청 처리
         @JavascriptInterface
         fun onKoreanSearchQuery(koreanQuery: String) {
             val trimmed = koreanQuery.trim()
@@ -217,6 +216,7 @@ class MainActivity : AppCompatActivity() {
                     Rules:
                     - Output ONLY the single best search title string, nothing else.
                     - Do not include quotes, explanations, or markdown.
+                    - Example: "드래곤볼" -> "Dragon Ball"
                     - Example: "장송의 프리렌" -> "Frieren: Beyond Journey's End"
                     - Example: "귀멸의 칼날" -> "Demon Slayer: Kimetsu no Yaiba"
                     - Example: "주술회전" -> "Jujutsu Kaisen"
@@ -268,7 +268,7 @@ class MainActivity : AppCompatActivity() {
                 if (translatedTitle.isNotEmpty()) {
                     searchTitleCache[koreanQuery] = translatedTitle
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "검색 변환: $translatedTitle", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "검색 실행: $translatedTitle", Toast.LENGTH_SHORT).show()
                         applyTranslatedSearchToWeb(translatedTitle)
                     }
                 }
@@ -285,10 +285,11 @@ class MainActivity : AppCompatActivity() {
         val js = """
             (function() {
                 const title = $escaped;
-                const inputs = Array.from(document.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="Search" i], input[placeholder*="검색" i]'));
+                const inputs = Array.from(document.querySelectorAll('input[type="search"], input[type="text"], input[placeholder*="Type to search" i], input[placeholder*="Search" i]'));
                 let targetInput = inputs.find(el => el.offsetParent !== null && (el.value && /[가-힣]/.test(el.value)))
                                || inputs.find(el => el.offsetParent !== null);
                 if (targetInput) {
+                    targetInput.focus();
                     const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
                     if (nativeSetter) {
                         nativeSetter.call(targetInput, title);
@@ -298,18 +299,29 @@ class MainActivity : AppCompatActivity() {
                     targetInput.dispatchEvent(new Event('input', { bubbles: true }));
                     targetInput.dispatchEvent(new Event('change', { bubbles: true }));
 
-                    const form = targetInput.closest('form');
-                    if (form) {
-                        const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button');
-                        if (submitBtn) {
-                            submitBtn.click();
-                        } else {
-                            form.submit();
+                    // 1) Reanime 검색 페이지의 'Apply' 버튼 자동 클릭
+                    setTimeout(function() {
+                        const clickables = Array.from(document.querySelectorAll('button, a, div[role="button"], span'));
+                        const applyBtn = clickables.find(el => {
+                            const txt = (el.textContent || '').trim();
+                            return txt === 'Apply' && el.offsetParent !== null;
+                        });
+                        if (applyBtn) {
+                            applyBtn.click();
+                            const innerBtn = applyBtn.querySelector('button') || applyBtn.parentElement?.querySelector('button');
+                            if (innerBtn) innerBtn.click();
                         }
-                    } else {
+
+                        // 2) Apply 버튼이 없거나 반응이 없을 경우 엔터 및 검색 URL 직접 이동 병행
                         targetInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                         targetInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                    }
+
+                        if (!applyBtn && window.location.pathname.includes('search')) {
+                            const url = new URL(window.location.href);
+                            url.searchParams.set('keyword', title);
+                            window.location.href = url.toString();
+                        }
+                    }, 120);
                 } else {
                     window.location.href = 'https://reanime.cz/search?keyword=' + encodeURIComponent(title);
                 }
@@ -807,7 +819,6 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (window === window.top) {
-                    // 한글 검색어 감지 및 가로채기 (엔터키, 폼 제출, 검색 버튼 클릭)
                     let lastKoreanSearchTs = 0;
                     function tryInterceptKoreanSearch(rawVal, eventToCancel) {
                         if (!rawVal || !/[가-힣]/.test(rawVal)) return false;
@@ -848,11 +859,11 @@ class MainActivity : AppCompatActivity() {
                     }, true);
 
                     document.addEventListener('click', function(e) {
-                        const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"], a') : null;
+                        const btn = e.target && e.target.closest ? e.target.closest('button, [role="button"], a, div') : null;
                         if (!btn) return;
-                        const container = btn.closest('form, header, nav, [class*="search" i], [id*="search" i]');
-                        if (container) {
-                            const inp = container.querySelector('input[type="search"], input[type="text"], input');
+                        const txt = (btn.textContent || '').trim();
+                        if (txt === 'Apply' || btn.closest('form, header, nav, [class*="search" i], [id*="search" i]')) {
+                            const inp = document.querySelector('input[placeholder*="Type to search" i], input[type="search"], input[type="text"]');
                             if (inp && inp.value && /[가-힣]/.test(inp.value)) {
                                 tryInterceptKoreanSearch(inp.value, e);
                             }
@@ -1306,8 +1317,9 @@ class MainActivity : AppCompatActivity() {
                     Rules:
                     1. Translate accurately into natural Korean conversational tone (구어체) matching character context.
                     2. Convert Japanese/Korean names in Western order (Given + Family) to Family + Given order (e.g., "Tanjiro Kamado" -> "카마도 탄지로").
-                    3. Keep ASS tags like {\i1} or \N intact.
-                    4. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
+                    3. Watch out for reversed/mirrored on-screen text (sign/typesetting) written backwards in English (e.g., "ESRUC" is "CURSE" backwards -> translate as "저주", "TAEHT" -> "그것" etc.). Never leave reversed English words untranslated.
+                    4. Keep ASS tags like {\i1} or \N intact.
+                    5. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
                 """.trimIndent()
 
                 val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
