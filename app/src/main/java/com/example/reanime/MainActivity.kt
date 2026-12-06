@@ -45,7 +45,6 @@ import kotlin.math.roundToLong
 
 class MainActivity : AppCompatActivity() {
 
-    // 자막 번역용 다중 무료 모델 체인 (하루 총 20 + 500 + 1,500 = 2,020회 무료 한도 자동 활용)
     private val TRANSLATE_MODELS = listOf(
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
@@ -81,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private var lastPageUrl: String = ""
     @Volatile private var activeCues: List<SubtitleCue> = emptyList()
     @Volatile private var latestVideoTimeSec: Double = -1.0
+    @Volatile private var isPlayerControlsVisible: Boolean = false
     @Volatile private var lastTimeReportMs: Long = 0L
     @Volatile private var isPlayerVisibleOnPage: Boolean = false
     @Volatile private var syncOffsetSec: Double = 0.0
@@ -89,6 +89,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var isTranslating: Boolean = false
     @Volatile private var isSearchingTitle: Boolean = false
     private var lastLayoutFullscreenMode: Boolean? = null
+    private var lastLayoutControlsState: Boolean? = null
 
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
@@ -151,8 +152,9 @@ class MainActivity : AppCompatActivity() {
 
     inner class NativeBridge {
         @JavascriptInterface
-        fun onVideoTime(timeSec: Double) {
+        fun onVideoState(timeSec: Double, controlsVisible: Boolean) {
             latestVideoTimeSec = timeSec
+            isPlayerControlsVisible = controlsVisible
             lastTimeReportMs = System.currentTimeMillis()
         }
 
@@ -427,6 +429,7 @@ class MainActivity : AppCompatActivity() {
         activeCues = emptyList()
         rawAssContent = ""
         latestVideoTimeSec = -1.0
+        isPlayerControlsVisible = false
         syncOffsetSec = 0.0
         if (clearDetectedList) {
             synchronized(detectedSubtitleUrls) { detectedSubtitleUrls.clear() }
@@ -954,7 +957,7 @@ class MainActivity : AppCompatActivity() {
                         try {
                             if (!e.data) return;
                             if (e.data.__reanimeTime !== undefined && window.AndroidBridge) {
-                                window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
+                                window.AndroidBridge.onVideoState(Number(e.data.__reanimeTime), Boolean(e.data.__reanimeControls));
                             }
                             if (e.data.__reanimeSubUrl && window.AndroidBridge) {
                                 window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
@@ -982,6 +985,43 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
+                // 플레이어 하단 컨트롤 바가 화면에 보이는지 정밀 감지
+                function detectControlsVisible(videoEl) {
+                    if (videoEl.paused) return true;
+                    const selectors = [
+                        '.art-video-player.art-control-show',
+                        '.art-bottom',
+                        '.plyr--controls-shown',
+                        '.plyr__controls',
+                        '.vjs-user-active .vjs-control-bar',
+                        '.jw-flag-user-inactive',
+                        '[class*="control-bar"]',
+                        '[class*="controls"]'
+                    ];
+                    // Artplayer / Plyr 상태 클래스 우선 확인
+                    const artPlayer = document.querySelector('.art-video-player');
+                    if (artPlayer) {
+                        return artPlayer.classList.contains('art-control-show') || artPlayer.classList.contains('art-hover');
+                    }
+                    const plyrEl = document.querySelector('.plyr');
+                    if (plyrEl) {
+                        return !plyrEl.classList.contains('plyr--hide-controls');
+                    }
+                    // 범용 하단 컨트롤 요소 가시성 검사
+                    const candidates = document.querySelectorAll('[class*="bottom"], [class*="control"], [class*="bar"]');
+                    for (let i = 0; i < candidates.length; i++) {
+                        const el = candidates[i];
+                        const r = el.getBoundingClientRect();
+                        if (r.height >= 28 && r.height <= 90 && r.width > 180 && r.bottom > window.innerHeight - 30) {
+                            const st = window.getComputedStyle(el);
+                            if (st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.15) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+
                 setInterval(function() {
                     try {
                         if (window === window.top) {
@@ -1005,10 +1045,11 @@ class MainActivity : AppCompatActivity() {
                         for (let i = 0; i < vids.length; i++) {
                             const v = vids[i];
                             if (v.readyState > 0 && !isNaN(v.currentTime) && v.duration > 0) {
+                                const ctrlVisible = detectControlsVisible(v);
                                 if (window.AndroidBridge) {
-                                    window.AndroidBridge.onVideoTime(v.currentTime);
+                                    window.AndroidBridge.onVideoState(v.currentTime, ctrlVisible);
                                 } else if (window.top) {
-                                    window.top.postMessage({ __reanimeTime: v.currentTime }, '*');
+                                    window.top.postMessage({ __reanimeTime: v.currentTime, __reanimeControls: ctrlVisible }, '*');
                                 }
                                 break;
                             }
@@ -1023,7 +1064,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         });
                     } catch(e) {}
-                }, 150);
+                }, 120);
             })();
         """.trimIndent()
 
@@ -1057,14 +1098,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSubtitlePositionInstant(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
+        val controlsShown = isPlayerControlsVisible
 
-        if (lastLayoutFullscreenMode != isFullscreen) {
+        if (lastLayoutFullscreenMode != isFullscreen || lastLayoutControlsState != controlsShown) {
             lastLayoutFullscreenMode = isFullscreen
+            lastLayoutControlsState = controlsShown
             val lp = tvNativeSubtitle.layoutParams as FrameLayout.LayoutParams
             if (isFullscreen) {
                 lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 lp.topMargin = 0
-                lp.bottomMargin = (18 * density).toInt()
+                // 컨트롤 바가 보일 땐 82dp 위로, 숨겨지면 18dp 하단 밀착
+                lp.bottomMargin = if (controlsShown) (82 * density).toInt() else (18 * density).toInt()
                 tvNativeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 tvNativeSubtitle.translationY = 0f
             } else {
@@ -1084,7 +1128,8 @@ class MainActivity : AppCompatActivity() {
         val scale = webView.scale.takeIf { it > 0f } ?: density
         val playerTopPx = playerTopCssPx * scale
         val playerBottomPx = playerBottomCssPx * scale
-        val insetPx = 12f * density
+        // 작은 화면에서도 컨트롤 바가 보일 땐 62dp 위로 띄워 버튼과 겹침 방지
+        val insetPx = if (controlsShown) (62f * density) else (12f * density)
         val textHeight = if (tvNativeSubtitle.height > 0) tvNativeSubtitle.height.toFloat() else (36f * density)
 
         val targetY = if (playerBottomPx > 45f * density) {
@@ -1328,6 +1373,7 @@ class MainActivity : AppCompatActivity() {
                         .replace(Regex("""\{[^}]*\}"""), "")
                         .replace("\\N", "\n")
                         .replace("\\n", "\n")
+                        .replace(Regex("""(?<=[가-힣.!?,\s])N(?=[가-힣])"""), "\n")
                         .trim()
                     if (cleanText.isNotEmpty()) {
                         result.add(SubtitleCue(start, end, cleanText))
@@ -1353,7 +1399,6 @@ class MainActivity : AppCompatActivity() {
 
         val requestJson = JSONObject().apply {
             if (isGemma) {
-                // Gemma 모델은 systemInstruction/thinkingConfig 없이 user 프롬프트에 지침 통합
                 val combinedPrompt = "$systemPrompt\n\nInput JSON array:\n${JSONArray(batch)}"
                 put("contents", JSONArray().apply {
                     put(JSONObject().apply {
@@ -1437,7 +1482,7 @@ class MainActivity : AppCompatActivity() {
                     1. Translate accurately into natural Korean conversational tone (구어체) matching character context.
                     2. Convert Japanese/Korean names in Western order (Given + Family) to Family + Given order (e.g., "Tanjiro Kamado" -> "카마도 탄지로").
                     3. Watch out for reversed/mirrored on-screen text (sign/typesetting) written backwards in English (e.g., "ESRUC" is "CURSE" backwards -> translate as "저주"). Never leave reversed English words untranslated.
-                    4. Keep ASS tags like {\i1} or \N intact.
+                    4. Keep ASS line break "\N" (with backslash) intact or use a single space; never output standalone "N" without backslash.
                     5. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
                 """.trimIndent()
 
@@ -1474,7 +1519,6 @@ class MainActivity : AppCompatActivity() {
                                 }
                                 lastErr = "HTTP ${resp.code}: $apiErrMsg"
 
-                                // 429(한도 초과) 또는 404(미지원 모델) 시 다음 무료 모델로 즉시 자동 전환
                                 if (resp.code == 429 || resp.code == 404) {
                                     currentModelIdx++
                                     if (currentModelIdx < TRANSLATE_MODELS.size) {
