@@ -47,8 +47,8 @@
 
         <Button
             android:id="@+id/btnToggleMenu"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
+            android:layout_width="60dp"
+            android:layout_height="60dp"
             android:backgroundTint="#CC1A1A1A"
             android:insetTop="0dp"
             android:insetBottom="0dp"
@@ -57,7 +57,7 @@
             android:padding="0dp"
             android:text="+"
             android:textColor="#FFFFFF"
-            android:textSize="22sp"
+            android:textSize="26sp"
             android:textStyle="bold" />
     </FrameLayout>
 
@@ -71,7 +71,6 @@
         android:padding="14dp"
         android:visibility="gone">
 
-        <!-- 상단 상태 및 페이지 탭 / 닫기 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -116,7 +115,7 @@
             <Button
                 android:id="@+id/btnTabSub"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="40dp"
                 android:layout_marginEnd="4dp"
                 android:layout_weight="1"
                 android:backgroundTint="#1565C0"
@@ -130,7 +129,7 @@
             <Button
                 android:id="@+id/btnTabSync"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="40dp"
                 android:layout_marginEnd="4dp"
                 android:layout_weight="1"
                 android:backgroundTint="#2A2A2A"
@@ -144,7 +143,7 @@
             <Button
                 android:id="@+id/btnTabApi"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="40dp"
                 android:layout_weight="1"
                 android:backgroundTint="#2A2A2A"
                 android:insetTop="0dp"
@@ -160,7 +159,7 @@
             android:layout_height="1dp"
             android:background="#333333" />
 
-        <!-- ==================== 1페이지: 자막 (기존 1번 + 2번) ==================== -->
+        <!-- ==================== 1페이지: 자막 ==================== -->
         <LinearLayout
             android:id="@+id/pageSubtitles"
             android:layout_width="match_parent"
@@ -265,14 +264,31 @@
                     android:textSize="12sp" />
 
                 <Button
+                    android:id="@+id/btnRetryTranslate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="42dp"
+                    android:layout_marginEnd="6dp"
+                    android:backgroundTint="#8D4004"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="번역 새로고침"
+                    android:textColor="#FFE0B2"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <Button
                     android:id="@+id/btnAiTranslate"
                     android:layout_width="wrap_content"
                     android:layout_height="42dp"
                     android:backgroundTint="#1565C0"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
-                    android:paddingStart="16dp"
-                    android:paddingEnd="16dp"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
                     android:text="AI 번역 시작"
                     android:textColor="#FFFFFF"
                     android:textSize="12.5sp"
@@ -310,7 +326,7 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- ==================== 2페이지: 싱크 및 화면 조절 (기존 3번 + 4번) ==================== -->
+        <!-- ==================== 2페이지: 싱크 및 화면 조절 ==================== -->
         <LinearLayout
             android:id="@+id/pageSyncAndStyle"
             android:layout_width="match_parent"
