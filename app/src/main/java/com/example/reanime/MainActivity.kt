@@ -175,7 +175,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateToggleButtonSizeForMode(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
-        // 작은 화면: 키패드 한 칸 크기의 정사각형(60dp), 전체화면: 기존 소형(34dp) 유지
         val sizePx = if (isFullscreen) (34f * density).toInt() else (60f * density).toInt()
         val marginBottomPx = if (isFullscreen) (36f * density).toInt() else (52f * density).toInt()
 
@@ -427,7 +426,7 @@ class MainActivity : AppCompatActivity() {
             val file = File(getSubCacheDir(), entry.fileName)
             if (!file.exists()) return false
             val assText = file.readText(Charsets.UTF_8)
-            val parsed = parseAssToCues(assText)
+            val parsed = sanitizeCuesForPlayback(parseAssToCues(assText))
             if (parsed.isEmpty()) return false
 
             rawAssContent = assText
@@ -546,7 +545,7 @@ class MainActivity : AppCompatActivity() {
 
         val decoded = decodeSubtitleBytes(unpackedBytes)
         val normalizedAss = normalizeAnySubtitleToAss(decoded)
-        val parsed = parseAssToCues(normalizedAss)
+        val parsed = sanitizeCuesForPlayback(parseAssToCues(normalizedAss))
         if (parsed.isEmpty()) {
             setStatus("자막 파일에서 대사를 찾지 못했습니다.")
             return false
@@ -582,6 +581,38 @@ class MainActivity : AppCompatActivity() {
         } else {
             utf8Str
         }
+    }
+
+    // ==================== 자막 큐 정리 및 영어 잔존 판별 ====================
+
+    private fun sanitizeCuesForPlayback(rawCues: List<SubtitleCue>): List<SubtitleCue> {
+        if (rawCues.isEmpty()) return emptyList()
+        val sorted = rawCues
+            .filter { it.text.isNotBlank() && it.endSec > it.startSec }
+            .sortedBy { it.startSec }
+
+        val result = ArrayList<SubtitleCue>(sorted.size)
+        for (cue in sorted) {
+            val prev = result.lastOrNull()
+            if (prev != null && cue.startSec < prev.endSec && (prev.endSec - cue.startSec) < 1.2) {
+                val adjustedEnd = (cue.startSec - 0.05).coerceAtLeast(prev.startSec + 0.2)
+                result[result.lastIndex] = prev.copy(endSec = adjustedEnd)
+            }
+            result.add(cue)
+        }
+        return result
+    }
+
+    private fun containsUntranslatedEnglish(text: String): Boolean {
+        val cleaned = text
+            .replace(Regex("""\{[^}]*\}"""), "")
+            .replace("\\N", " ")
+            .replace("\\n", " ")
+            .replace(Regex("""https?://\S+"""), "")
+        val words = Regex("""[A-Za-z]{2,}""").findAll(cleaned).map { it.value.lowercase() }.toList()
+        if (words.isEmpty()) return false
+        val allowed = setOf("ai", "bgm", "ost", "ed", "op", "pv", "cm", "tv", "sns", "gps", "ok")
+        return words.any { it !in allowed }
     }
 
     inner class NativeBridge {
@@ -2455,7 +2486,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        return result
+        return sanitizeCuesForPlayback(result)
     }
 
     private fun parseAssTimeToSec(t: String): Double {
@@ -2465,6 +2496,26 @@ class MainActivity : AppCompatActivity() {
         val m = parts[1].toDoubleOrNull() ?: 0.0
         val s = parts[2].toDoubleOrNull() ?: 0.0
         return h * 3600.0 + m * 60.0 + s
+    }
+
+    private fun extractJsonArrayFromResponse(responseStr: String): JSONArray {
+        val rawText = JSONObject(responseStr)
+            .getJSONArray("candidates")
+            .getJSONObject(0)
+            .getJSONObject("content")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+            .trim()
+
+        val jsonStart = rawText.indexOf('[')
+        val jsonEnd = rawText.lastIndexOf(']')
+        val contentStr = if (jsonStart != -1 && jsonEnd > jsonStart) {
+            rawText.substring(jsonStart, jsonEnd + 1)
+        } else {
+            rawText.removePrefix("```json").removeSuffix("```").trim()
+        }
+        return JSONArray(contentStr)
     }
 
     private fun buildTranslateRequest(modelName: String, apiKey: String, systemPrompt: String, batch: List<String>): Request {
@@ -2557,7 +2608,7 @@ class MainActivity : AppCompatActivity() {
                 val systemPrompt = """
                     You are a professional anime subtitle translator translating from ANY source language into natural Korean.
                     Rules:
-                    1. Translate accurately into natural Korean conversational tone (구어체) matching character context.
+                    1. Translate EVERY line accurately into natural Korean conversational tone (구어체) matching character context. Do NOT leave English dialogue untranslated.
                     2. Convert Japanese/Korean names in Western order (Given + Family) to Family + Given order (e.g., "Tanjiro Kamado" -> "카마도 탄지로").
                     3. Watch out for reversed/mirrored on-screen text (sign/typesetting) written backwards in English (e.g., "ESRUC" is "CURSE" backwards -> translate as "저주"). Never leave reversed English words untranslated.
                     4. Keep ASS line break "\N" (with backslash) intact or use a single space; never output standalone "N" without backslash.
@@ -2630,24 +2681,7 @@ class MainActivity : AppCompatActivity() {
                         throw Exception("번역 요청 실패 ($lastErr)")
                     }
 
-                    val rawText = JSONObject(responseStr)
-                        .getJSONArray("candidates")
-                        .getJSONObject(0)
-                        .getJSONObject("content")
-                        .getJSONArray("parts")
-                        .getJSONObject(0)
-                        .getString("text")
-                        .trim()
-
-                    val jsonStart = rawText.indexOf('[')
-                    val jsonEnd = rawText.lastIndexOf(']')
-                    val contentStr = if (jsonStart != -1 && jsonEnd > jsonStart) {
-                        rawText.substring(jsonStart, jsonEnd + 1)
-                    } else {
-                        rawText.removePrefix("```json").removeSuffix("```").trim()
-                    }
-
-                    val translatedArray = JSONArray(contentStr)
+                    val translatedArray = extractJsonArrayFromResponse(responseStr)
 
                     for (j in 0 until translatedArray.length()) {
                         if (startIdx + j < dialogueIndices.size) {
@@ -2673,10 +2707,39 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                // 영어 잔존 대사 자동 재번역 패스
+                val leftoverIndices = dialogueIndices.indices.filter { idx ->
+                    val cols = lines[dialogueIndices[idx]].trimStart().substring(9).split(",")
+                    val currentText = if (cols.size >= 10) cols.subList(9, cols.size).joinToString(",") else ""
+                    containsUntranslatedEnglish(currentText)
+                }
+
+                if (leftoverIndices.isNotEmpty() && leftoverIndices.size <= 150) {
+                    setStatus("영어 잔존 자막 ${leftoverIndices.size}줄 자동 재번역 중...")
+                    val leftoverBatch = leftoverIndices.map { originalTexts[it] }
+                    val retryModel = TRANSLATE_MODELS.first()
+                    val retryReq = buildTranslateRequest(retryModel, apiKey, systemPrompt, leftoverBatch)
+                    try {
+                        httpClient.newCall(retryReq).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val retryArr = extractJsonArrayFromResponse(resp.body?.string() ?: "")
+                                for (k in 0 until minOf(leftoverIndices.size, retryArr.length())) {
+                                    val lineIdx = dialogueIndices[leftoverIndices[k]]
+                                    val cols = lines[lineIdx].trimStart().substring(9).split(",").toMutableList()
+                                    val head = cols.subList(0, 9).joinToString(",")
+                                    lines[lineIdx] = "Dialogue:$head,${retryArr.getString(k)}"
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+
                 val finishedAss = lines.joinToString("\n")
                 rawAssContent = finishedAss
                 val finalParsed = parseAssToCues(finishedAss)
                 withContext(Dispatchers.Main) {
+                    activeCues = finalParsed
+                    enableHideOriginalSubtitlesFlag()
                     setRetryTranslateVisible(false)
                     buildCompactKoreanTitleAsync("AI번역") { compactTitle ->
                         saveCurrentSubtitleToFifoCache(finishedAss, finalParsed.size, compactTitle, syncOffsetSec)
