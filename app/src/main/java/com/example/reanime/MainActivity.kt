@@ -3,9 +3,13 @@ package com.example.reanime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
+import android.util.AttributeSet
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
@@ -92,13 +96,7 @@ class MainActivity : AppCompatActivity() {
 
                 rawAssContent = normalizedAss
                 activeCues = parsed
-                hideWebDefaultSubtitles()
-
-                // 첨부 직후 자막 박스가 정상 작동하는지 즉시 시각적으로 표시
-                tvNativeSubtitle.text = "자막 적용 완료 (총 ${parsed.size}줄)"
-                tvNativeSubtitle.visibility = View.VISIBLE
-                tvNativeSubtitle.bringToFront()
-                findViewById<View>(R.id.controlOverlay).bringToFront()
+                enableHideOriginalSubtitlesFlag()
 
                 Toast.makeText(this, "자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -131,6 +129,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun hasCustomSubtitle(): Boolean {
+            return activeCues.isNotEmpty()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
@@ -144,6 +147,9 @@ class MainActivity : AppCompatActivity() {
         tvNativeSubtitle = findViewById(R.id.tvNativeSubtitle)
         menuContainer = findViewById(R.id.menuContainer)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
+
+        // 검은 박스 없이도 밝은 배경에서 글자가 선명히 보이도록 진한 검은 외곽선 그림자 보강
+        tvNativeSubtitle.setShadowLayer(6f, 2f, 2f, Color.BLACK)
 
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
         registerUniversalIframeScript()
@@ -231,7 +237,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 injectTopMessageReceiver()
                 if (activeCues.isNotEmpty()) {
-                    hideWebDefaultSubtitles()
+                    enableHideOriginalSubtitlesFlag()
                 }
             }
         }
@@ -292,11 +298,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 크로스 오리진 iframe을 포함한 모든 문서 시작 시점에 자동 주입되는 스크립트
+     * 크로스 오리진 iframe을 포함한 모든 프레임 시작 시점에 주입:
+     * 1) 비디오 currentTime을 상위로 보고
+     * 2) 한글 자막이 활성화되면 iframe 내부의 기존 영자막(textTracks, ::cue, 자막 DOM)을 즉시 숨김
      */
     private fun registerUniversalIframeScript() {
         val universalJs = """
             (function() {
+                window.__reanimeHideSub = false;
+
+                function applyHideSubtitlesInCurrentFrame() {
+                    try {
+                        if (!document.getElementById('reanime-hide-orig-sub')) {
+                            const st = document.createElement('style');
+                            st.id = 'reanime-hide-orig-sub';
+                            st.innerHTML = `
+                                video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; text-shadow: none !important; }
+                                video::-webkit-media-text-track-container { display: none !important; opacity: 0 !important; }
+                                video::-webkit-media-text-track-display { display: none !important; opacity: 0 !important; }
+                                .jw-captions, .jw-text-track-display, .vjs-text-track-display, .plyr__captions,
+                                [class*="caption"], [class*="subtitle"], [id*="caption"], [id*="subtitle"] {
+                                    display: none !important;
+                                    opacity: 0 !important;
+                                    visibility: hidden !important;
+                                }
+                            `;
+                            (document.head || document.documentElement).appendChild(st);
+                        }
+                        document.querySelectorAll('video').forEach(function(v) {
+                            if (v.textTracks) {
+                                for (let i = 0; i < v.textTracks.length; i++) {
+                                    if (v.textTracks[i].mode !== 'disabled') {
+                                        v.textTracks[i].mode = 'disabled';
+                                    }
+                                }
+                            }
+                        });
+                    } catch(e) {}
+                }
+
                 if (window === window.top) {
                     window.addEventListener('message', function(e) {
                         try {
@@ -308,11 +348,30 @@ class MainActivity : AppCompatActivity() {
                             }
                         } catch(err) {}
                     });
+                } else {
+                    window.addEventListener('message', function(e) {
+                        if (e.data && e.data.__reanimeSetHideSub === true) {
+                            window.__reanimeHideSub = true;
+                            applyHideSubtitlesInCurrentFrame();
+                        }
+                    });
                 }
 
-                // 모든 프레임(메인 + 외부 iframe)에서 100ms마다 비디오 재생 시간 보고
                 setInterval(function() {
                     try {
+                        let shouldHide = window.__reanimeHideSub;
+                        if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
+                            shouldHide = true;
+                            window.__reanimeHideSub = true;
+                            // 모든 하위 iframe에 자막 숨김 신호 브로드캐스트
+                            document.querySelectorAll('iframe').forEach(function(f) {
+                                try { f.contentWindow.postMessage({ __reanimeSetHideSub: true }, '*'); } catch(e) {}
+                            });
+                        }
+                        if (shouldHide) {
+                            applyHideSubtitlesInCurrentFrame();
+                        }
+
                         const vids = document.querySelectorAll('video');
                         for (let i = 0; i < vids.length; i++) {
                             const v = vids[i];
@@ -335,7 +394,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         });
                     } catch(e) {}
-                }, 100);
+                }, 150);
             })();
         """.trimIndent()
 
@@ -344,22 +403,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun enableHideOriginalSubtitlesFlag() {
+        val js = """
+            (function() {
+                window.__reanimeHideSub = true;
+                document.querySelectorAll('iframe').forEach(function(f) {
+                    try { f.contentWindow.postMessage({ __reanimeSetHideSub: true }, '*'); } catch(e) {}
+                });
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
     private fun injectTopMessageReceiver() {
         val js = """
             (function() {
-                if (!window.__reanimeTopListener) {
-                    window.__reanimeTopListener = true;
-                    window.addEventListener('message', function(e) {
-                        try {
-                            if (e.data && e.data.__reanimeTime !== undefined && window.AndroidBridge) {
-                                window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
-                            }
-                            if (e.data && e.data.__reanimeSubUrl && window.AndroidBridge) {
-                                window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
-                            }
-                        } catch(err) {}
-                    });
-                }
                 const adStyle = document.createElement('style');
                 adStyle.innerHTML = 'iframe[src*="ads"], div[id*="ad-"], div[class*="ad-banner"], .adsbygoogle, [id*="popunder"], [class*="overlay-ad"] { display: none !important; visibility: hidden !important; height: 0 !important; }';
                 document.head.appendChild(adStyle);
@@ -398,36 +456,6 @@ class MainActivity : AppCompatActivity() {
                 delay(100)
             }
         }
-    }
-
-    private fun hideWebDefaultSubtitles() {
-        val js = """
-            (function() {
-                function hideInDoc(doc) {
-                    try {
-                        if (!doc) return;
-                        if (!doc.getElementById('reanime-hide-orig-sub')) {
-                            const st = doc.createElement('style');
-                            st.id = 'reanime-hide-orig-sub';
-                            st.innerHTML = 'video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; } .jw-captions, .vjs-text-track-display, .plyr__captions, [class*="caption"], [class*="subtitle"] { opacity: 0 !important; visibility: hidden !important; }';
-                            doc.head.appendChild(st);
-                        }
-                        doc.querySelectorAll('video').forEach(v => {
-                            if (v.textTracks) {
-                                for (let i = 0; i < v.textTracks.length; i++) {
-                                    v.textTracks[i].mode = 'hidden';
-                                }
-                            }
-                        });
-                    } catch(e) {}
-                }
-                hideInDoc(document);
-                document.querySelectorAll('iframe').forEach(f => {
-                    try { hideInDoc(f.contentDocument); } catch(e) {}
-                });
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
     }
 
     private fun closeMenu() {
@@ -736,7 +764,7 @@ class MainActivity : AppCompatActivity() {
                     val parsedPartial = parseAssToCues(partialAss)
                     withContext(Dispatchers.Main) {
                         activeCues = parsedPartial
-                        hideWebDefaultSubtitles()
+                        enableHideOriginalSubtitlesFlag()
                     }
 
                     if (endIdx < originalTexts.size) {
