@@ -29,9 +29,12 @@ import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
-    private val AI_API_ENDPOINT = "https://api.openai.com/v1/chat/completions"
-    private val AI_API_KEY = "YOUR_API_KEY_HERE"
-    private val AI_MODEL = "gpt-4o-mini"
+    // =========================================================================
+    // [설정] OpenAI API 키 입력 (sk-로 시작하는 키)
+    // =========================================================================
+    private val OPENAI_API_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+    private val OPENAI_API_KEY = "YOUR_OPENAI_API_KEY"
+    private val OPENAI_MODEL = "gpt-4o-mini"
 
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
@@ -39,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private var rawAssContent: String = ""
+    private var interceptedWebSubtitleUrl: String = ""
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -59,7 +64,7 @@ class MainActivity : AppCompatActivity() {
                 contentResolver.openInputStream(it)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     rawAssContent = reader.readText()
                     injectAssSubtitleToWebView(rawAssContent)
-                    Toast.makeText(this, "ASS 자막 적용 완료", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "로컬 .ASS 자막 적용 완료", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 Toast.makeText(this, "자막 파일 읽기 실패: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -80,12 +85,13 @@ class MainActivity : AppCompatActivity() {
             openAssLauncher.launch(arrayOf("*/*"))
         }
 
+        // AI 번역 버튼: 1) 첨부된 ASS 우선 번역 -> 2) 없으면 웹 자막 트랙 자동 추출 후 OpenAI 번역
         findViewById<Button>(R.id.btnAiTranslate).setOnClickListener {
-            if (rawAssContent.isEmpty()) {
-                Toast.makeText(this, "먼저 .ASS 자막 파일을 첨부해 주세요.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+            if (rawAssContent.isNotEmpty()) {
+                translateAssWithOpenAI(rawAssContent)
+            } else {
+                extractWebSubtitleAndTranslate()
             }
-            translateAssWithAI(rawAssContent)
         }
 
         val cookieManager = CookieManager.getInstance()
@@ -109,10 +115,19 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val url = request?.url?.toString()?.lowercase() ?: return super.shouldInterceptRequest(view, request)
-                if (adBlockHosts.any { url.contains(it) }) {
+                val url = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
+                val lowerUrl = url.lowercase()
+
+                // 1. 광고 차단
+                if (adBlockHosts.any { lowerUrl.contains(it) }) {
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
+
+                // 2. 웹 플레이어가 불러오는 외부 자막(.vtt / .srt / .ass) URL 자동 포착
+                if (lowerUrl.contains(".vtt") || lowerUrl.contains(".srt") || lowerUrl.contains(".ass")) {
+                    interceptedWebSubtitleUrl = url
+                }
+
                 return super.shouldInterceptRequest(view, request)
             }
 
@@ -177,7 +192,109 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl("https://reanime.ro/")
+        // 요청하신 신규 도메인 적용
+        webView.loadUrl("https://reanime.cz/")
+    }
+
+    /**
+     * 로컬 ASS 파일이 없을 때, 웹 플레이어의 <track> 또는 네트워크로 포착된 자막 파일을 가져와 ASS 형식으로 변환 후 OpenAI 번역 실행
+     */
+    private fun extractWebSubtitleAndTranslate() {
+        val extractJs = """
+            (function() {
+                const track = document.querySelector('video track[src]');
+                if (track && track.src) return track.src;
+                const video = document.querySelector('video');
+                if (video && video.textTracks && video.textTracks.length > 0) {
+                    const cues = video.textTracks[0].cues;
+                    if (cues && cues.length > 0) {
+                        let out = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+                        for (let i = 0; i < cues.length; i++) {
+                            const c = cues[i];
+                            out += "Dialogue: 0," + fmt(c.startTime) + "," + fmt(c.endTime) + ",Default,,0,0,0,," + c.text.replace(/\n/g, "\\N") + "\n";
+                        }
+                        return "INLINE_ASS::" + out;
+                    }
+                }
+                function fmt(sec) {
+                    const h = Math.floor(sec / 3600);
+                    const m = Math.floor((sec % 3600) / 60);
+                    const s = (sec % 60).toFixed(2).padStart(5, '0');
+                    return h + ":" + String(m).padStart(2, '0') + ":" + s;
+                }
+                return "";
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(extractJs) { result ->
+            val cleaned = result?.trim('"') ?: ""
+            when {
+                cleaned.startsWith("INLINE_ASS::") -> {
+                    val assData = cleaned.removePrefix("INLINE_ASS::").replace("\\n", "\n")
+                    rawAssContent = assData
+                    translateAssWithOpenAI(assData)
+                }
+                cleaned.startsWith("http") -> {
+                    downloadSubtitleAndTranslate(cleaned)
+                }
+                interceptedWebSubtitleUrl.isNotEmpty() -> {
+                    downloadSubtitleAndTranslate(interceptedWebSubtitleUrl)
+                }
+                else -> {
+                    Toast.makeText(
+                        this,
+                        "영상 재생 후 자막 트랙이 감지되지 않았습니다. .ASS 파일을 첨부하거나 영상을 먼저 재생해 주세요.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun downloadSubtitleAndTranslate(subUrl: String) {
+        Toast.makeText(this, "웹 자막 트랙 감지됨! 다운로드 후 AI 번역 시작...", Toast.LENGTH_SHORT).show()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val req = Request.Builder().url(subUrl).build()
+                val rawSub = httpClient.newCall(req).execute().use { it.body?.string() ?: "" }
+                val assConverted = if (rawSub.contains("[Events]")) rawSub else convertVttOrSrtToAss(rawSub)
+                rawAssContent = assConverted
+                withContext(Dispatchers.Main) {
+                    translateAssWithOpenAI(assConverted)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "웹 자막 다운로드 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun convertVttOrSrtToAss(content: String): String {
+        val sb = StringBuilder("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+        val blocks = content.replace("\r\n", "\n").split("\n\n")
+        val timeRegex = Regex("""(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}""")
+
+        for (block in blocks) {
+            val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val timeLineIdx = lines.indexOfFirst { timeRegex.containsMatchIn(it) }
+            if (timeLineIdx != -1 && timeLineIdx + 1 < lines.size) {
+                val times = lines[timeLineIdx].split("-->").map { it.trim().replace(",", ".") }
+                val start = normalizeTime(times[0])
+                val end = normalizeTime(times[1].split(" ")[0])
+                val text = lines.subList(timeLineIdx + 1, lines.size)
+                    .joinToString("\\N")
+                    .replace(Regex("<[^>]*>"), "")
+                sb.appendLine("Dialogue: 0,$start,$end,Default,,0,0,0,,$text")
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun normalizeTime(t: String): String {
+        val parts = t.split(":")
+        return if (parts.size == 2) "0:${parts[0]}:${parts[1].take(5)}"
+        else "${parts[0].trimStart('0').ifEmpty { "0" }}:${parts[1]}:${parts[2].take(5)}"
     }
 
     private fun injectAdBlockCssAndSubtitleEngine() {
@@ -273,8 +390,13 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("if(window.__loadAssText) window.__loadAssText('$base64');", null)
     }
 
-    private fun translateAssWithAI(assContent: String) {
-        Toast.makeText(this, "AI 자막 번역 시작... (대사량에 따라 수 초 소요)", Toast.LENGTH_LONG).show()
+    private fun translateAssWithOpenAI(assContent: String) {
+        if (OPENAI_API_KEY == "YOUR_OPENAI_API_KEY" || OPENAI_API_KEY.isBlank()) {
+            Toast.makeText(this, "MainActivity.kt에 OpenAI API 키를 먼저 입력해 주세요.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        Toast.makeText(this, "OpenAI 자막 번역 시작... (실시간 반영)", Toast.LENGTH_SHORT).show()
 
         scope.launch(Dispatchers.IO) {
             try {
@@ -304,7 +426,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val requestJson = JSONObject().apply {
-                        put("model", AI_MODEL)
+                        put("model", OPENAI_MODEL)
                         put("messages", JSONArray().apply {
                             put(JSONObject().apply {
                                 put("role", "user")
@@ -315,8 +437,8 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val req = Request.Builder()
-                        .url(AI_API_ENDPOINT)
-                        .addHeader("Authorization", "Bearer $AI_API_KEY")
+                        .url(OPENAI_API_ENDPOINT)
+                        .addHeader("Authorization", "Bearer $OPENAI_API_KEY")
                         .addHeader("Content-Type", "application/json")
                         .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
                         .build()
@@ -355,7 +477,7 @@ class MainActivity : AppCompatActivity() {
 
                 rawAssContent = lines.joinToString("\n")
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "AI 자막 번역 완료!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "OpenAI 자막 번역 완료!", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
