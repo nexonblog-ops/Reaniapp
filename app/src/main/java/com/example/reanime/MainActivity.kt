@@ -45,10 +45,15 @@ import kotlin.math.roundToLong
 
 class MainActivity : AppCompatActivity() {
 
-    private val GEMINI_MODEL = "gemini-3-flash-preview"
+    // 자막 번역용 다중 무료 모델 체인 (하루 총 20 + 500 + 1,500 = 2,020회 무료 한도 자동 활용)
+    private val TRANSLATE_MODELS = listOf(
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemma-4-31b-it"
+    )
     private val SEARCH_FALLBACK_MODELS = listOf(
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash",
+        "gemini-3.1-flash-lite-preview",
+        "gemma-4-31b-it",
         "gemini-3-flash-preview"
     )
     private val PREFS_NAME = "reanime_prefs"
@@ -202,7 +207,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolveTitleViaFreeSources(koreanQuery: String): String {
-        // 1순위: AniList 공식 공개 API (API 키 불필요, 무제한 무료, 한국어 애니 제목/유의어 매칭 지원)
         try {
             val gql = """
                 query (${'$'}search: String) {
@@ -234,7 +238,6 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {}
 
-        // 2순위: 구글 번역 무료 공개 API (Gemini 할당량과 완전히 무관)
         try {
             val encoded = URLEncoder.encode(koreanQuery, "UTF-8")
             val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ko&tl=en&dt=t&q=$encoded"
@@ -273,10 +276,8 @@ class MainActivity : AppCompatActivity() {
 
         scope.launch(Dispatchers.IO) {
             try {
-                // 1) 무료 AniList + 구글 번역으로 먼저 즉시 변환 (HTTP 429 없음)
                 var translatedTitle = resolveTitleViaFreeSources(koreanQuery)
 
-                // 2) 무료 소스 실패 시에만 Gemini API 보조 호출
                 if (translatedTitle.isBlank()) {
                     val apiKey = getSavedApiKey()
                     if (apiKey.isNotBlank()) {
@@ -1346,6 +1347,55 @@ class MainActivity : AppCompatActivity() {
         return h * 3600.0 + m * 60.0 + s
     }
 
+    private fun buildTranslateRequest(modelName: String, apiKey: String, systemPrompt: String, batch: List<String>): Request {
+        val isGemma = modelName.startsWith("gemma", ignoreCase = true)
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent"
+
+        val requestJson = JSONObject().apply {
+            if (isGemma) {
+                // Gemma 모델은 systemInstruction/thinkingConfig 없이 user 프롬프트에 지침 통합
+                val combinedPrompt = "$systemPrompt\n\nInput JSON array:\n${JSONArray(batch)}"
+                put("contents", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().apply {
+                            put(JSONObject().put("text", combinedPrompt))
+                        })
+                    })
+                })
+                put("generationConfig", JSONObject().apply {
+                    put("temperature", 0.2)
+                })
+            } else {
+                put("systemInstruction", JSONObject().apply {
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().put("text", systemPrompt))
+                    })
+                })
+                put("contents", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().apply {
+                            put(JSONObject().put("text", JSONArray(batch).toString()))
+                        })
+                    })
+                })
+                put("generationConfig", JSONObject().apply {
+                    put("temperature", 0.2)
+                    put("responseMimeType", "application/json")
+                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                })
+            }
+        }
+
+        return Request.Builder()
+            .url(endpoint)
+            .addHeader("x-goog-api-key", apiKey)
+            .addHeader("Content-Type", "application/json")
+            .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+    }
+
     private fun translateAssWithGemini(assContent: String) {
         val apiKey = getSavedApiKey()
         if (apiKey.isBlank()) {
@@ -1391,10 +1441,9 @@ class MainActivity : AppCompatActivity() {
                     5. Output ONLY a valid JSON array of translated Korean strings matching the exact count and order of the input array.
                 """.trimIndent()
 
-                val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
-
                 val chunkSize = 100
                 val totalChunks = (originalTexts.size + chunkSize - 1) / chunkSize
+                var currentModelIdx = 0
 
                 for ((chunkIdx, startIdx) in (originalTexts.indices step chunkSize).withIndex()) {
                     val endIdx = minOf(startIdx + chunkSize, originalTexts.size)
@@ -1402,39 +1451,47 @@ class MainActivity : AppCompatActivity() {
 
                     val startPct = (startIdx * 100) / originalTexts.size
                     updateTranslateProgress(maxOf(5, startPct), visible = true)
-                    setStatus("AI 번역 중... (${chunkIdx + 1}/$totalChunks 구간, $endIdx/${originalTexts.size}줄)")
 
-                    val requestJson = JSONObject().apply {
-                        put("systemInstruction", JSONObject().apply {
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().put("text", systemPrompt))
-                            })
-                        })
-                        put("contents", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("role", "user")
-                                put("parts", JSONArray().apply {
-                                    put(JSONObject().put("text", JSONArray(batch).toString()))
-                                })
-                            })
-                        })
-                        put("generationConfig", JSONObject().apply {
-                            put("temperature", 0.2)
-                            put("responseMimeType", "application/json")
-                            put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                        })
+                    var responseStr = ""
+                    var chunkSuccess = false
+                    var lastErr = ""
+
+                    while (currentModelIdx < TRANSLATE_MODELS.size && !chunkSuccess) {
+                        val activeModel = TRANSLATE_MODELS[currentModelIdx]
+                        setStatus("AI 번역 중 [$activeModel]... (${chunkIdx + 1}/$totalChunks 구간, $endIdx/${originalTexts.size}줄)")
+
+                        val req = buildTranslateRequest(activeModel, apiKey, systemPrompt, batch)
+                        httpClient.newCall(req).execute().use { resp ->
+                            val bodyText = resp.body?.string() ?: ""
+                            if (resp.isSuccessful) {
+                                responseStr = bodyText
+                                chunkSuccess = true
+                            } else {
+                                val apiErrMsg = try {
+                                    JSONObject(bodyText).getJSONObject("error").getString("message")
+                                } catch (_: Exception) {
+                                    resp.message
+                                }
+                                lastErr = "HTTP ${resp.code}: $apiErrMsg"
+
+                                // 429(한도 초과) 또는 404(미지원 모델) 시 다음 무료 모델로 즉시 자동 전환
+                                if (resp.code == 429 || resp.code == 404) {
+                                    currentModelIdx++
+                                    if (currentModelIdx < TRANSLATE_MODELS.size) {
+                                        setStatus("$activeModel 한도 도달 → ${TRANSLATE_MODELS[currentModelIdx]} 모델로 자동 전환...")
+                                    }
+                                } else {
+                                    throw Exception(lastErr)
+                                }
+                            }
+                        }
                     }
 
-                    val req = Request.Builder()
-                        .url(endpoint)
-                        .addHeader("x-goog-api-key", apiKey)
-                        .addHeader("Content-Type", "application/json")
-                        .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
-                        .build()
+                    if (!chunkSuccess) {
+                        throw Exception("모든 무료 모델 한도 초과 ($lastErr)")
+                    }
 
-                    val responseStr = executeWithRetry(req)
-
-                    val contentStr = JSONObject(responseStr)
+                    val rawText = JSONObject(responseStr)
                         .getJSONArray("candidates")
                         .getJSONObject(0)
                         .getJSONObject("content")
@@ -1442,9 +1499,14 @@ class MainActivity : AppCompatActivity() {
                         .getJSONObject(0)
                         .getString("text")
                         .trim()
-                        .removePrefix("```json")
-                        .removeSuffix("```")
-                        .trim()
+
+                    val jsonStart = rawText.indexOf('[')
+                    val jsonEnd = rawText.lastIndexOf(']')
+                    val contentStr = if (jsonStart != -1 && jsonEnd > jsonStart) {
+                        rawText.substring(jsonStart, jsonEnd + 1)
+                    } else {
+                        rawText.removePrefix("```json").removeSuffix("```").trim()
+                    }
 
                     val translatedArray = JSONArray(contentStr)
 
@@ -1468,7 +1530,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (endIdx < originalTexts.size) {
-                        delay(2000)
+                        delay(1500)
                     }
                 }
 
@@ -1487,31 +1549,6 @@ class MainActivity : AppCompatActivity() {
                 isTranslating = false
             }
         }
-    }
-
-    private suspend fun executeWithRetry(req: Request): String {
-        var lastError = ""
-        for (attempt in 1..3) {
-            httpClient.newCall(req).execute().use { resp ->
-                val bodyText = resp.body?.string() ?: ""
-                if (resp.isSuccessful) return bodyText
-
-                val apiErrMsg = try {
-                    JSONObject(bodyText).getJSONObject("error").getString("message")
-                } catch (_: Exception) {
-                    resp.message
-                }
-                lastError = "HTTP ${resp.code}: $apiErrMsg"
-
-                if (resp.code == 429 && attempt < 3) {
-                    setStatus("무료 한도 대기로 15초 후 자동 재시도... ($attempt/3)")
-                    delay(15000)
-                } else {
-                    throw Exception(lastError)
-                }
-            }
-        }
-        throw Exception(lastError)
     }
 
     private fun hideSystemUI() {
