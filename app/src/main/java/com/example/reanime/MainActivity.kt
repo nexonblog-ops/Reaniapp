@@ -3,6 +3,7 @@ package com.example.reanime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -96,6 +97,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlOverlay: FrameLayout
     private lateinit var btnToggleMenu: Button
     private lateinit var btnRecentSubs: Button
+    private lateinit var btnRetryTranslate: Button
 
     private lateinit var pageSubtitles: LinearLayout
     private lateinit var pageSyncAndStyle: LinearLayout
@@ -173,12 +175,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateToggleButtonSizeForMode(isFullscreen: Boolean) {
         val density = resources.displayMetrics.density
-        // 작은 화면(비전체화면)은 46dp로 넉넉히, 전체화면은 방해 최소화를 위해 34dp 유지
-        val sizePx = if (isFullscreen) (34f * density).toInt() else (46f * density).toInt()
-        val marginBottomPx = if (isFullscreen) (36f * density).toInt() else (48f * density).toInt()
+        // 작은 화면: 키패드 한 칸 크기의 정사각형(60dp), 전체화면: 기존 소형(34dp) 유지
+        val sizePx = if (isFullscreen) (34f * density).toInt() else (60f * density).toInt()
+        val marginBottomPx = if (isFullscreen) (36f * density).toInt() else (52f * density).toInt()
 
         btnToggleMenu.layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
-        btnToggleMenu.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isFullscreen) 17f else 22f)
+        btnToggleMenu.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isFullscreen) 17f else 26f)
 
         val overlayLp = controlOverlay.layoutParams as FrameLayout.LayoutParams
         overlayLp.bottomMargin = marginBottomPx
@@ -190,11 +192,11 @@ class MainActivity : AppCompatActivity() {
         pageSyncAndStyle.visibility = if (pageIndex == 1) View.VISIBLE else View.GONE
         pageApiSettings.visibility = if (pageIndex == 2) View.VISIBLE else View.GONE
 
-        val activeColor = Color.parseColor("#1565C0")
-        val inactiveColor = Color.parseColor("#2A2A2A")
-        btnTabSub.setBackgroundColor(if (pageIndex == 0) activeColor else inactiveColor)
-        btnTabSync.setBackgroundColor(if (pageIndex == 1) activeColor else inactiveColor)
-        btnTabApi.setBackgroundColor(if (pageIndex == 2) activeColor else inactiveColor)
+        val activeTint = ColorStateList.valueOf(Color.parseColor("#1565C0"))
+        val inactiveTint = ColorStateList.valueOf(Color.parseColor("#2A2A2A"))
+        btnTabSub.backgroundTintList = if (pageIndex == 0) activeTint else inactiveTint
+        btnTabSync.backgroundTintList = if (pageIndex == 1) activeTint else inactiveTint
+        btnTabApi.backgroundTintList = if (pageIndex == 2) activeTint else inactiveTint
     }
 
     // ==================== 저장된 자막 목록(최대 10개 · 선입선출 내부 처리) ====================
@@ -1366,6 +1368,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setRetryTranslateVisible(visible: Boolean) {
+        runOnUiThread {
+            if (::btnRetryTranslate.isInitialized) {
+                btnRetryTranslate.visibility = if (visible) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
     private fun turnOffCurrentSubtitleOnly(reason: String) {
         activeCues = emptyList()
         rawAssContent = ""
@@ -1376,6 +1386,7 @@ class MainActivity : AppCompatActivity() {
             tvNativeSubtitle.visibility = View.GONE
             tvLoadedSubInfo.text = "자막 꺼짐 ('최근'에서 다시 적용 가능)"
             updateTranslateProgress(0, visible = false)
+            setRetryTranslateVisible(false)
             tvStatusBanner.text = reason
         }
     }
@@ -1443,6 +1454,7 @@ class MainActivity : AppCompatActivity() {
         controlOverlay = findViewById(R.id.controlOverlay)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
         btnRecentSubs = findViewById(R.id.btnRecentSubs)
+        btnRetryTranslate = findViewById(R.id.btnRetryTranslate)
 
         pageSubtitles = findViewById(R.id.pageSubtitles)
         pageSyncAndStyle = findViewById(R.id.pageSyncAndStyle)
@@ -1511,6 +1523,18 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnLoadAss).setOnClickListener {
             openAssLauncher.launch(arrayOf("*/*"))
+        }
+
+        btnRetryTranslate.setOnClickListener {
+            if (isTranslating) {
+                Toast.makeText(this, "이미 번역이 진행 중입니다.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (rawAssContent.isNotEmpty()) {
+                translateAssWithGemini(rawAssContent)
+            } else {
+                detectAllSubtitlesAndPrompt()
+            }
         }
 
         findViewById<Button>(R.id.btnAiTranslate).setOnClickListener {
@@ -2348,20 +2372,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleTranslateError(errMessage: String) {
         updateTranslateProgress(0, visible = false)
-        setStatus("번역 오류 — 다시 시도하거나 새로고침하세요.")
+        setRetryTranslateVisible(true)
+        setStatus("API 번역 오류 — '번역 새로고침'으로 다시 시도하세요.")
 
         AlertDialog.Builder(this)
             .setTitle("AI 번역 오류")
-            .setMessage("$errMessage\n\n연결이 끊겼거나 응답이 지연되었습니다. 바로 다시 시도하거나 페이지를 새로고침할 수 있습니다.")
-            .setPositiveButton("다시 시도") { _, _ ->
+            .setMessage("$errMessage\n\nAPI 연결이 실패했거나 응답이 지연되었습니다. 번역 새로고침으로 바로 다시 시도할 수 있습니다.")
+            .setPositiveButton("번역 새로고침") { _, _ ->
                 if (rawAssContent.isNotEmpty()) {
                     translateAssWithGemini(rawAssContent)
                 } else {
                     detectAllSubtitlesAndPrompt()
                 }
-            }
-            .setNeutralButton("페이지 새로고침") { _, _ ->
-                webView.reload()
             }
             .setNegativeButton("닫기", null)
             .show()
@@ -2502,6 +2524,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         isTranslating = true
+        setRetryTranslateVisible(false)
         setStatus("AI 번역 준비 중...")
         updateTranslateProgress(5, visible = true)
 
@@ -2654,6 +2677,7 @@ class MainActivity : AppCompatActivity() {
                 rawAssContent = finishedAss
                 val finalParsed = parseAssToCues(finishedAss)
                 withContext(Dispatchers.Main) {
+                    setRetryTranslateVisible(false)
                     buildCompactKoreanTitleAsync("AI번역") { compactTitle ->
                         saveCurrentSubtitleToFifoCache(finishedAss, finalParsed.size, compactTitle, syncOffsetSec)
                         tvLoadedSubInfo.text = "$compactTitle · ${finalParsed.size}줄"
