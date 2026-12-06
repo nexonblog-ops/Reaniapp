@@ -37,6 +37,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.net.URLEncoder
 import java.nio.charset.Charset
@@ -231,7 +232,6 @@ class MainActivity : AppCompatActivity() {
                 let animeTitle = "";
                 let episodeNum = "";
 
-                // 브레드크럼(Home > 작품명 > Episode N)에서 추출
                 const bodyText = document.body ? document.body.innerText : "";
                 const crumbMatch = bodyText.match(/Home\s*>\s*([^\n>]+)\s*>\s*Episode\s*(\d+(?:\.\d+)?)/i);
                 if (crumbMatch) {
@@ -239,7 +239,6 @@ class MainActivity : AppCompatActivity() {
                     episodeNum = crumbMatch[2].trim();
                 }
 
-                // 못 찾았을 경우 document.title 또는 h1/h2에서 보조 추출
                 if (!animeTitle) {
                     const docTitle = document.title || "";
                     const epM = docTitle.match(/Episode\s*(\d+(?:\.\d+)?)/i);
@@ -315,7 +314,6 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {}
 
-        // 구글 번역 영->한 보조
         try {
             val encoded = URLEncoder.encode(englishOrRomajiTitle, "UTF-8")
             val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ko&dt=t&q=$encoded"
@@ -423,7 +421,6 @@ class MainActivity : AppCompatActivity() {
                     matchedKeyword = kw
                     break
                 }
-                // 앞 두 단어만 잘라서 재검색
                 val shortKw = kw.split(" ").take(2).joinToString(" ")
                 if (shortKw.length >= 2 && shortKw != kw) {
                     val resShort = queryAnissiaAnimeList(shortKw)
@@ -511,7 +508,6 @@ class MainActivity : AppCompatActivity() {
                     return@withContext
                 }
 
-                // 현재 회차와 일치하는 항목을 맨 위로 정렬
                 val sorted = if (targetEpisode.isNotBlank()) {
                     captions.sortedByDescending {
                         val epClean = it.episode.replace(Regex("[^0-9.]"), "")
@@ -542,7 +538,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun convertToDirectDownloadIfPossible(url: String): String {
-        // 구글 드라이브 공유 링크 -> 직링크 변환
         val gdriveRegex = Regex("""drive\.google\.com/file/d/([a-zA-Z0-9_-]+)""")
         val m1 = gdriveRegex.find(url)
         if (m1 != null) {
@@ -562,7 +557,6 @@ class MainActivity : AppCompatActivity() {
         val directUrl = convertToDirectDownloadIfPossible(rawUrl)
         val lower = directUrl.lowercase().substringBefore('?')
 
-        // 직링크(.smi/.ass/.srt 또는 구글 드라이브)인 경우 즉시 다운로드 시도
         if (lower.endsWith(".smi") || lower.endsWith(".ass") || lower.endsWith(".srt") || directUrl.contains("drive.google.com/uc?export=download")) {
             setStatus("애니시아 자막 즉시 다운로드 중 (${caption.name})...")
             scope.launch(Dispatchers.IO) {
@@ -586,7 +580,6 @@ class MainActivity : AppCompatActivity() {
                                 return@withContext
                             }
                         }
-                        // HTML 페이지가 반환된 경우 인앱 팝업 웹뷰로 열기
                         showInAppCreatorWebView(rawUrl, caption.name)
                     }
                 } catch (_: Exception) {
@@ -631,7 +624,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 블로그/구글 드라이브 등에서 다운로드 버튼을 눌렀을 때 가로채기
             setDownloadListener { downloadUrl, userAgent, _, _, _ ->
                 fetchAndApplyFromCreator(downloadUrl, creatorName, userAgent) {
                     dialogRef?.dismiss()
@@ -714,7 +706,6 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         val normalized = smiContent.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n")
 
-        // <SYNC Start=12345> 기준으로 블록 분리
         val syncRegex = Regex("""<SYNC\s+Start\s*=\s*(\d+)[^>]*>""", RegexOption.IGNORE_CASE)
         val matches = syncRegex.findAll(normalized).toList()
 
@@ -727,7 +718,6 @@ class MainActivity : AppCompatActivity() {
             val contentEnd = if (i + 1 < matches.size) matches[i + 1].range.first else normalized.length
             var rawChunk = normalized.substring(contentStart, contentEnd)
 
-            // 주석/불필요 태그 제거 및 줄바꿈 정리
             rawChunk = rawChunk.replace(Regex("""<!--[\s\S]*?-->"""), "")
             rawChunk = rawChunk.replace(Regex("""</?(BODY|SAMI|HEAD|TITLE|STYLE|FONT|P|B|I|U|SPAN|DIV)[^>]*>""", RegexOption.IGNORE_CASE), "")
             rawChunk = rawChunk.replace(Regex("""<BR\s*/?>""", RegexOption.IGNORE_CASE), "\n")
