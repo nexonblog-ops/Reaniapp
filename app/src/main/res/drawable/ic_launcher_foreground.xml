@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 번개/스파크 배경 포인트 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,66 L36,42 L44,46 L35,62 L48,60 L34,82 L38,65 Z" />
+    <!-- R 글자 -->
+    <path
+        android:fillColor="#D4FF00"
+        android:strokeColor="#000000"
+        android:strokeWidth="2.5"
+        android:pathData="M34,36 L52,36 C58,36 61,39 60,45 C59,49 56,52 52,53 L58,68 L49,68 L44,54 L41,54 L39,68 L30,68 Z M42,43 L41,48 L48,48 C50,48 52,47 52,45 C52,43 51,43 49,43 Z" />
+    <!-- e 글자 -->
+    <path
+        android:fillColor="#D4FF00"
+        android:strokeColor="#000000"
+        android:strokeWidth="2.5"
+        android:pathData="M62,55 C62,48 67,44 74,44 C80,44 83,48 82,55 L82,58 L69,58 C69,61 71,62 74,62 C76,62 78,61 79,60 L82,65 C79,67 76,68 72,68 C65,68 62,63 62,55 Z M69,53 L75,53 C75,50 74,49 72,49 C70,49 69,50 69,53 Z" />
+</vector>
