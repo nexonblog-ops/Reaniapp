@@ -879,7 +879,6 @@ class MainActivity : AppCompatActivity() {
         return cues
     }
 
-    // 큐 정렬 및 미세 겹침(150ms 이하) 보정
     private fun normalizeAndSortCues(rawCues: List<SubtitleCue>): List<SubtitleCue> {
         val sorted = rawCues.sortedWith(compareBy<SubtitleCue> { it.startMs }.thenBy { it.endMs })
         val result = mutableListOf<SubtitleCue>()
@@ -907,7 +906,6 @@ class MainActivity : AppCompatActivity() {
         return ((hours * 3600L) + (minutes * 60L) + seconds) * 1000L + millis
     }
 
-    // 영문 대사 잔존 여부 판별 (예: Die, Naruto! 같은 잔존 영문 감지)
     private fun hasResidualEnglish(text: String): Boolean {
         val stripped = text.replace(Regex("<[^>]*>"), "").trim()
         if (stripped.isEmpty()) return false
@@ -1070,7 +1068,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (_: Exception) {
-                // 번역 실패 시 기존 캐시 또는 원문 유지하여 재시도 가능 상태 유지
                 for (line in lines) {
                     resultMap[line] = translatedCache[line] ?: line
                 }
