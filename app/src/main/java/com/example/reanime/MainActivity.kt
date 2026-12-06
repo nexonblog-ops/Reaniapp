@@ -3,6 +3,7 @@ package com.example.reanime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -16,6 +17,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -55,14 +57,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLoadedSubInfo: TextView
     private lateinit var tvDetectedSubCount: TextView
     private lateinit var tvSyncOffset: TextView
+    private lateinit var layoutTranslateProgress: LinearLayout
+    private lateinit var pbTranslateProgress: ProgressBar
+    private lateinit var tvTranslatePercent: TextView
     private lateinit var menuContainer: LinearLayout
+    private lateinit var controlOverlay: FrameLayout
     private lateinit var btnToggleMenu: Button
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private var rawAssContent: String = ""
+    private var lastPageUrl: String = ""
     @Volatile private var activeCues: List<SubtitleCue> = emptyList()
     @Volatile private var latestVideoTimeSec: Double = -1.0
+    @Volatile private var lastTimeReportMs: Long = 0L
+    @Volatile private var isPlayerVisibleOnPage: Boolean = false
     @Volatile private var syncOffsetSec: Double = 0.0
     @Volatile private var playerBottomCssPx: Float = -1f
     @Volatile private var isTranslating: Boolean = false
@@ -129,10 +138,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onVideoTime(timeSec: Double) {
             latestVideoTimeSec = timeSec
+            lastTimeReportMs = System.currentTimeMillis()
         }
 
         @JavascriptInterface
-        fun onPlayerRect(bottomCssPx: Float) {
+        fun onPlayerRect(visible: Boolean, bottomCssPx: Float) {
+            isPlayerVisibleOnPage = visible
             playerBottomCssPx = bottomCssPx
         }
 
@@ -149,7 +160,6 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onRawSubtitleCaptured(label: String, rawText: String) {
             val lowerLabel = label.lowercase()
-            // 폰트(.ttf, .otf, .woff) 및 미디어 파일 제외
             if (lowerLabel.endsWith(".ttf") || lowerLabel.endsWith(".otf") || lowerLabel.endsWith(".woff") || lowerLabel.endsWith(".woff2")) {
                 return
             }
@@ -177,6 +187,41 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         return lower.endsWith(".vtt") || lower.endsWith(".srt") || lower.endsWith(".ass")
+    }
+
+    private fun updateTranslateProgress(percent: Int, visible: Boolean = true) {
+        runOnUiThread {
+            if (!visible) {
+                layoutTranslateProgress.visibility = View.GONE
+                pbTranslateProgress.progress = 0
+                tvTranslatePercent.text = "0%"
+            } else {
+                val clamped = percent.coerceIn(0, 100)
+                layoutTranslateProgress.visibility = View.VISIBLE
+                pbTranslateProgress.progress = clamped
+                tvTranslatePercent.text = "$clamped%"
+            }
+        }
+    }
+
+    private fun clearAllSubtitleState(reason: String, clearDetectedList: Boolean = true) {
+        activeCues = emptyList()
+        rawAssContent = ""
+        latestVideoTimeSec = -1.0
+        syncOffsetSec = 0.0
+        if (clearDetectedList) {
+            synchronized(detectedSubtitleUrls) { detectedSubtitleUrls.clear() }
+            synchronized(capturedSubBodies) { capturedSubBodies.clear() }
+        }
+        runOnUiThread {
+            tvNativeSubtitle.text = ""
+            tvNativeSubtitle.visibility = View.GONE
+            tvLoadedSubInfo.text = "적용된 자막 없음 (.ass / .srt)"
+            updateTranslateProgress(0, visible = false)
+            updateSyncLabel()
+            updateDetectedCountLabel()
+            tvStatusBanner.text = reason
+        }
     }
 
     private fun updateDetectedCountLabel() {
@@ -210,7 +255,11 @@ class MainActivity : AppCompatActivity() {
         tvLoadedSubInfo = findViewById(R.id.tvLoadedSubInfo)
         tvDetectedSubCount = findViewById(R.id.tvDetectedSubCount)
         tvSyncOffset = findViewById(R.id.tvSyncOffset)
+        layoutTranslateProgress = findViewById(R.id.layoutTranslateProgress)
+        pbTranslateProgress = findViewById(R.id.pbTranslateProgress)
+        tvTranslatePercent = findViewById(R.id.tvTranslatePercent)
         menuContainer = findViewById(R.id.menuContainer)
+        controlOverlay = findViewById(R.id.controlOverlay)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
 
         tvNativeSubtitle.setShadowLayer(6f, 2f, 2f, Color.BLACK)
@@ -228,6 +277,11 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<TextView>(R.id.btnClosePanel).setOnClickListener {
             closeMenu()
+        }
+
+        findViewById<Button>(R.id.btnClearSub).setOnClickListener {
+            clearAllSubtitleState("자막이 초기화되었습니다.", clearDetectedList = false)
+            Toast.makeText(this, "자막을 껐습니다.", Toast.LENGTH_SHORT).show()
         }
 
         findViewById<Button>(R.id.btnApiKey).setOnClickListener {
@@ -316,6 +370,22 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrBlank() && url != lastPageUrl) {
+                    lastPageUrl = url
+                    clearAllSubtitleState("새 페이지 이동 — 자막 초기화됨", clearDetectedList = true)
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (!url.isNullOrBlank() && url != lastPageUrl) {
+                    lastPageUrl = url
+                    clearAllSubtitleState("페이지 전환 — 이전 자막 자동 해제됨", clearDetectedList = true)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectTopMessageReceiver()
@@ -338,7 +408,7 @@ class MainActivity : AppCompatActivity() {
                 fullscreenContainer.addView(view)
 
                 tvNativeSubtitle.bringToFront()
-                findViewById<View>(R.id.controlOverlay).bringToFront()
+                controlOverlay.bringToFront()
                 menuContainer.bringToFront()
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -355,7 +425,7 @@ class MainActivity : AppCompatActivity() {
                 customViewCallback?.onCustomViewHidden()
 
                 tvNativeSubtitle.bringToFront()
-                findViewById<View>(R.id.controlOverlay).bringToFront()
+                controlOverlay.bringToFront()
                 menuContainer.bringToFront()
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -370,6 +440,7 @@ class MainActivity : AppCompatActivity() {
                 } else if (customView != null) {
                     webView.webChromeClient?.onHideCustomView()
                 } else if (webView.canGoBack()) {
+                    clearAllSubtitleState("뒤로 이동 — 자막 초기화됨", clearDetectedList = true)
                     webView.goBack()
                 } else {
                     isEnabled = false
@@ -386,11 +457,14 @@ class MainActivity : AppCompatActivity() {
         updateDetectedCountLabel()
         menuContainer.visibility = View.VISIBLE
         menuContainer.bringToFront()
-        btnToggleMenu.text = "×"
+        // 패널이 열리면 하단 + 버튼은 잠시 숨기고 패널 내 '닫기 ✕'로 닫도록 정리
+        controlOverlay.visibility = View.GONE
     }
 
     private fun closeMenu() {
         menuContainer.visibility = View.GONE
+        controlOverlay.visibility = View.VISIBLE
+        controlOverlay.bringToFront()
         btnToggleMenu.text = "+"
     }
 
@@ -586,9 +660,14 @@ class MainActivity : AppCompatActivity() {
                                 const v = document.querySelector('video');
                                 if (v) targetEl = v;
                             }
-                            if (targetEl && window.AndroidBridge) {
-                                const rect = targetEl.getBoundingClientRect();
-                                window.AndroidBridge.onPlayerRect(rect.bottom);
+                            if (window.AndroidBridge) {
+                                if (targetEl) {
+                                    const rect = targetEl.getBoundingClientRect();
+                                    const isVisible = rect.bottom > 40 && rect.top < window.innerHeight;
+                                    window.AndroidBridge.onPlayerRect(isVisible, rect.bottom);
+                                } else {
+                                    window.AndroidBridge.onPlayerRect(false, -1);
+                                }
                             }
 
                             if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
@@ -693,7 +772,10 @@ class MainActivity : AppCompatActivity() {
         scope.launch(Dispatchers.Main) {
             while (isActive) {
                 val cues = activeCues
-                if (cues.isEmpty()) {
+                val isFullscreen = customView != null
+                val hasFreshVideoSignal = (System.currentTimeMillis() - lastTimeReportMs) < 1500L
+
+                if (cues.isEmpty() || (!isFullscreen && !isPlayerVisibleOnPage) || !hasFreshVideoSignal) {
                     if (tvNativeSubtitle.visibility != View.GONE) {
                         tvNativeSubtitle.visibility = View.GONE
                     }
@@ -710,9 +792,11 @@ class MainActivity : AppCompatActivity() {
                             if (tvNativeSubtitle.visibility != View.VISIBLE) {
                                 tvNativeSubtitle.visibility = View.VISIBLE
                             }
-                            updateSubtitlePositionAndSize(customView != null)
+                            updateSubtitlePositionAndSize(isFullscreen)
                             tvNativeSubtitle.bringToFront()
-                            findViewById<View>(R.id.controlOverlay).bringToFront()
+                            if (controlOverlay.visibility == View.VISIBLE) {
+                                controlOverlay.bringToFront()
+                            }
                             if (menuContainer.visibility == View.VISIBLE) {
                                 menuContainer.bringToFront()
                             }
@@ -832,6 +916,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun downloadSubtitleAndTranslate(subUrl: String) {
         setStatus("원본 자막 다운로드 중...")
+        updateTranslateProgress(5, visible = true)
         scope.launch(Dispatchers.IO) {
             try {
                 val req = Request.Builder()
@@ -851,6 +936,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 setStatus("자막 다운로드 실패: ${e.message}")
+                updateTranslateProgress(0, visible = false)
             }
         }
     }
@@ -941,6 +1027,7 @@ class MainActivity : AppCompatActivity() {
 
         isTranslating = true
         setStatus("AI 번역 준비 중...")
+        updateTranslateProgress(5, visible = true)
 
         scope.launch(Dispatchers.IO) {
             try {
@@ -961,6 +1048,7 @@ class MainActivity : AppCompatActivity() {
 
                 if (originalTexts.isEmpty()) {
                     setStatus("번역할 자막 대사가 없습니다.")
+                    updateTranslateProgress(0, visible = false)
                     isTranslating = false
                     return@launch
                 }
@@ -983,7 +1071,9 @@ class MainActivity : AppCompatActivity() {
                     val endIdx = minOf(startIdx + chunkSize, originalTexts.size)
                     val batch = originalTexts.subList(startIdx, endIdx)
 
-                    setStatus("AI 번역 중... (${chunkIdx + 1}/$totalChunks 구간, 총 ${originalTexts.size}줄)")
+                    val startPct = (startIdx * 100) / originalTexts.size
+                    updateTranslateProgress(maxOf(5, startPct), visible = true)
+                    setStatus("AI 번역 중... (${chunkIdx + 1}/$totalChunks 구간, $endIdx/${originalTexts.size}줄)")
 
                     val requestJson = JSONObject().apply {
                         put("systemInstruction", JSONObject().apply {
@@ -1038,6 +1128,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
+                    val donePct = (endIdx * 100) / originalTexts.size
+                    updateTranslateProgress(donePct, visible = true)
+
                     val partialAss = lines.joinToString("\n")
                     val parsedPartial = parseAssToCues(partialAss)
                     withContext(Dispatchers.Main) {
@@ -1051,7 +1144,8 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 rawAssContent = lines.joinToString("\n")
-                setStatus("한국어 번역 완료! (총 ${originalTexts.size}줄)")
+                updateTranslateProgress(100, visible = true)
+                setStatus("한국어 번역 완료! 100% (총 ${originalTexts.size}줄)")
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@MainActivity, "한국어 자막 번역 완료!", Toast.LENGTH_SHORT).show()
                 }
