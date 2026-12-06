@@ -65,10 +65,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var latestVideoTimeSec: Double = -1.0
     @Volatile private var syncOffsetSec: Double = 0.0
     @Volatile private var playerBottomCssPx: Float = -1f
-    @Volatile private var playerHeightCssPx: Float = -1f
     @Volatile private var isTranslating: Boolean = false
 
-    // 감지된 자막 URL 및 브라우저 내부에서 직접 캡처한 원문 자막 저장소
     private val detectedSubtitleUrls = linkedSetOf<String>()
     private val capturedSubBodies = linkedMapOf<String, String>()
 
@@ -134,9 +132,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun onPlayerRect(bottomCssPx: Float, heightCssPx: Float) {
+        fun onPlayerRect(bottomCssPx: Float) {
             playerBottomCssPx = bottomCssPx
-            playerHeightCssPx = heightCssPx
         }
 
         @JavascriptInterface
@@ -151,6 +148,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onRawSubtitleCaptured(label: String, rawText: String) {
+            val lowerLabel = label.lowercase()
+            // 폰트(.ttf, .otf, .woff) 및 미디어 파일 제외
+            if (lowerLabel.endsWith(".ttf") || lowerLabel.endsWith(".otf") || lowerLabel.endsWith(".woff") || lowerLabel.endsWith(".woff2")) {
+                return
+            }
             if (rawText.contains("-->") || rawText.contains("Dialogue:", ignoreCase = true)) {
                 val key = label.ifBlank { "캡처된 자막 #${capturedSubBodies.size + 1}" }
                 synchronized(capturedSubBodies) {
@@ -167,11 +169,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isLikelySubtitleUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        if (lower.endsWith(".ts") || lower.endsWith(".m4s") || lower.endsWith(".mp4") || lower.endsWith(".jpg") || lower.endsWith(".png")) {
+        val lower = url.lowercase().substringBefore('?')
+        if (lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".woff") || lower.endsWith(".woff2") ||
+            lower.endsWith(".ts") || lower.endsWith(".m4s") || lower.endsWith(".mp4") ||
+            lower.endsWith(".jpg") || lower.endsWith(".png") || lower.endsWith(".css") || lower.endsWith(".js")
+        ) {
             return false
         }
-        return lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.startsWith("blob:")
+        return lower.endsWith(".vtt") || lower.endsWith(".srt") || lower.endsWith(".ass")
     }
 
     private fun updateDetectedCountLabel() {
@@ -251,7 +256,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 3구간: 자막 싱크 조절 (-1.0s / -0.1s / +0.1s / +1.0s / 초기화)
         findViewById<Button>(R.id.btnSyncMinus01).setOnClickListener { adjustSync(-0.1) }
         findViewById<Button>(R.id.btnSyncPlus01).setOnClickListener { adjustSync(0.1) }
         findViewById<Button>(R.id.btnSyncMinus1).setOnClickListener { adjustSync(-1.0) }
@@ -290,7 +294,7 @@ class MainActivity : AppCompatActivity() {
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
 
-                if (isLikelySubtitleUrl(url) && !lowerUrl.startsWith("blob:")) {
+                if (isLikelySubtitleUrl(url)) {
                     synchronized(detectedSubtitleUrls) {
                         detectedSubtitleUrls.add(url)
                     }
@@ -401,17 +405,17 @@ class MainActivity : AppCompatActivity() {
         tvSyncOffset.text = String.format(Locale.US, "싱크: %s%.1fs (터치 시 초기화)", sign, syncOffsetSec)
     }
 
-    /**
-     * 모든 프레임(메인 + 외부 iframe) 시작 시점에 주입:
-     * 1) fetch() / XHR 응답을 가로채어 브라우저가 내려받은 .vtt/.ass/.srt 자막 원문 자체를 캡처
-     * 2) 비디오 재생 시간 및 플레이어 박스 좌표 보고
-     * 3) 한글 자막 적용 시 기존 영자막 숨김
-     */
     private fun registerUniversalIframeScript() {
         val universalJs = """
             (function() {
                 window.__reanimeHideSub = false;
                 window.__reanimeAutoClickedOff = false;
+
+                function isSubFileUrl(u) {
+                    if (!u) return false;
+                    const clean = String(u).toLowerCase().split('?')[0];
+                    return clean.endsWith('.vtt') || clean.endsWith('.srt') || clean.endsWith('.ass');
+                }
 
                 function sendCapturedSubtitle(label, text) {
                     if (!text || typeof text !== 'string') return;
@@ -423,7 +427,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 브라우저 fetch() 후킹: 브라우저 세션/Referer 그대로 받아온 자막 원문 캡처
                 if (!window.__reanimeFetchHooked && window.fetch) {
                     window.__reanimeFetchHooked = true;
                     const origFetch = window.fetch;
@@ -431,8 +434,7 @@ class MainActivity : AppCompatActivity() {
                         const reqUrl = (typeof arguments[0] === 'string') ? arguments[0] : (arguments[0] && arguments[0].url ? arguments[0].url : '');
                         return origFetch.apply(this, arguments).then(function(resp) {
                             try {
-                                const lower = reqUrl.toLowerCase();
-                                if (lower.indexOf('.vtt') !== -1 || lower.indexOf('.srt') !== -1 || lower.indexOf('.ass') !== -1 || lower.indexOf('sub') !== -1) {
+                                if (isSubFileUrl(reqUrl)) {
                                     const fileName = reqUrl.split('/').pop().split('?')[0] || '자막 트랙';
                                     resp.clone().text().then(function(txt) {
                                         sendCapturedSubtitle(fileName, txt);
@@ -444,7 +446,6 @@ class MainActivity : AppCompatActivity() {
                     };
                 }
 
-                // XHR 후킹
                 if (!window.__reanimeXhrHooked && window.XMLHttpRequest) {
                     window.__reanimeXhrHooked = true;
                     const origOpen = XMLHttpRequest.prototype.open;
@@ -456,8 +457,7 @@ class MainActivity : AppCompatActivity() {
                     XMLHttpRequest.prototype.send = function() {
                         this.addEventListener('load', function() {
                             try {
-                                const u = (this.__reanimeUrl || '').toLowerCase();
-                                if (typeof this.responseText === 'string' && (u.indexOf('.vtt') !== -1 || u.indexOf('.srt') !== -1 || u.indexOf('.ass') !== -1 || u.indexOf('sub') !== -1)) {
+                                if (typeof this.responseText === 'string' && isSubFileUrl(this.__reanimeUrl)) {
                                     const fileName = this.__reanimeUrl.split('/').pop().split('?')[0] || '자막 트랙';
                                     sendCapturedSubtitle(fileName, this.responseText);
                                 }
@@ -588,7 +588,7 @@ class MainActivity : AppCompatActivity() {
                             }
                             if (targetEl && window.AndroidBridge) {
                                 const rect = targetEl.getBoundingClientRect();
-                                window.AndroidBridge.onPlayerRect(rect.bottom, rect.height);
+                                window.AndroidBridge.onPlayerRect(rect.bottom);
                             }
 
                             if (window.AndroidBridge && window.AndroidBridge.hasCustomSubtitle()) {
@@ -768,7 +768,6 @@ class MainActivity : AppCompatActivity() {
         val isCapturedList = mutableListOf<Boolean>()
         val payloads = mutableListOf<String>()
 
-        // 1순위: 브라우저 fetch/XHR에서 원문 그대로 캡처된 자막
         synchronized(capturedSubBodies) {
             for ((label, rawText) in capturedSubBodies) {
                 labels.add("자막(원문 캡처): $label")
@@ -777,7 +776,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 2순위: 네트워크 요청에서 감지된 자막 URL
         synchronized(detectedSubtitleUrls) {
             for (u in detectedSubtitleUrls) {
                 val fileName = u.substringAfterLast('/').substringBefore('?')
@@ -825,6 +823,7 @@ class MainActivity : AppCompatActivity() {
         val assConverted = if (rawSub.contains("Dialogue:", ignoreCase = true)) rawSub else convertVttOrSrtToAss(rawSub)
         if (!assConverted.contains("Dialogue:")) {
             setStatus("오류: 자막 대사(Dialogue)가 비어 있습니다.")
+            Toast.makeText(this, "선택한 항목에 자막 대사가 없습니다.", Toast.LENGTH_SHORT).show()
             return
         }
         rawAssContent = assConverted
@@ -835,7 +834,6 @@ class MainActivity : AppCompatActivity() {
         setStatus("원본 자막 다운로드 중...")
         scope.launch(Dispatchers.IO) {
             try {
-                // Referer와 User-Agent를 포함하여 CDN 차단 우회
                 val req = Request.Builder()
                     .url(subUrl)
                     .addHeader("Referer", "https://reanime.cz/")
