@@ -22,6 +22,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -91,6 +93,13 @@ class MainActivity : AppCompatActivity() {
                 rawAssContent = normalizedAss
                 activeCues = parsed
                 hideWebDefaultSubtitles()
+
+                // 첨부 직후 자막 박스가 정상 작동하는지 즉시 시각적으로 표시
+                tvNativeSubtitle.text = "자막 적용 완료 (총 ${parsed.size}줄)"
+                tvNativeSubtitle.visibility = View.VISIBLE
+                tvNativeSubtitle.bringToFront()
+                findViewById<View>(R.id.controlOverlay).bringToFront()
+
                 Toast.makeText(this, "자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 Toast.makeText(this, "자막 파일 읽기 실패: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -137,6 +146,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
 
         webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
+        registerUniversalIframeScript()
 
         btnToggleMenu.setOnClickListener {
             if (menuContainer.visibility == View.VISIBLE) {
@@ -217,18 +227,9 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
-            override fun onLoadResource(view: WebView?, url: String?) {
-                super.onLoadResource(view, url)
-                // iframe 플레이어가 비디오 스트림을 로드할 때마다 브릿지 스크립트 재주입
-                val lower = url?.lowercase() ?: ""
-                if (lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains("embed") || lower.contains("player")) {
-                    injectCrossOriginTimeTracker()
-                }
-            }
-
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                injectCrossOriginTimeTracker()
+                injectTopMessageReceiver()
                 if (activeCues.isNotEmpty()) {
                     hideWebDefaultSubtitles()
                 }
@@ -247,7 +248,6 @@ class MainActivity : AppCompatActivity() {
                 fullscreenContainer.visibility = View.VISIBLE
                 fullscreenContainer.addView(view)
 
-                // 전체화면 전환 시 자막 TextView와 + 메뉴 버튼을 최상단으로 끌어올림
                 tvNativeSubtitle.bringToFront()
                 findViewById<View>(R.id.controlOverlay).bringToFront()
 
@@ -292,8 +292,82 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 100ms 주기로 네이티브 TextView에 현재 재생 시간의 자막 텍스트를 직접 렌더링
+     * 크로스 오리진 iframe을 포함한 모든 문서 시작 시점에 자동 주입되는 스크립트
      */
+    private fun registerUniversalIframeScript() {
+        val universalJs = """
+            (function() {
+                if (window === window.top) {
+                    window.addEventListener('message', function(e) {
+                        try {
+                            if (e.data && e.data.__reanimeTime !== undefined && window.AndroidBridge) {
+                                window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
+                            }
+                            if (e.data && e.data.__reanimeSubUrl && window.AndroidBridge) {
+                                window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
+                            }
+                        } catch(err) {}
+                    });
+                }
+
+                // 모든 프레임(메인 + 외부 iframe)에서 100ms마다 비디오 재생 시간 보고
+                setInterval(function() {
+                    try {
+                        const vids = document.querySelectorAll('video');
+                        for (let i = 0; i < vids.length; i++) {
+                            const v = vids[i];
+                            if (v.readyState > 0 && !isNaN(v.currentTime) && v.duration > 0) {
+                                if (window.AndroidBridge) {
+                                    window.AndroidBridge.onVideoTime(v.currentTime);
+                                } else if (window.top) {
+                                    window.top.postMessage({ __reanimeTime: v.currentTime }, '*');
+                                }
+                                break;
+                            }
+                        }
+                        document.querySelectorAll('video track[src]').forEach(function(tr) {
+                            if (tr.src) {
+                                if (window.AndroidBridge) {
+                                    window.AndroidBridge.onSubtitleUrlFound(tr.src);
+                                } else if (window.top) {
+                                    window.top.postMessage({ __reanimeSubUrl: tr.src }, '*');
+                                }
+                            }
+                        });
+                    } catch(e) {}
+                }, 100);
+            })();
+        """.trimIndent()
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(webView, universalJs, setOf("*"))
+        }
+    }
+
+    private fun injectTopMessageReceiver() {
+        val js = """
+            (function() {
+                if (!window.__reanimeTopListener) {
+                    window.__reanimeTopListener = true;
+                    window.addEventListener('message', function(e) {
+                        try {
+                            if (e.data && e.data.__reanimeTime !== undefined && window.AndroidBridge) {
+                                window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
+                            }
+                            if (e.data && e.data.__reanimeSubUrl && window.AndroidBridge) {
+                                window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
+                            }
+                        } catch(err) {}
+                    });
+                }
+                const adStyle = document.createElement('style');
+                adStyle.innerHTML = 'iframe[src*="ads"], div[id*="ad-"], div[class*="ad-banner"], .adsbygoogle, [id*="popunder"], [class*="overlay-ad"] { display: none !important; visibility: hidden !important; height: 0 !important; }';
+                document.head.appendChild(adStyle);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
     private fun startNativeSubtitleRenderLoop() {
         scope.launch(Dispatchers.Main) {
             while (isActive) {
@@ -303,10 +377,6 @@ class MainActivity : AppCompatActivity() {
                         tvNativeSubtitle.visibility = View.GONE
                     }
                 } else {
-                    // 브릿지로 시간이 안 들어올 경우 직접 JS 폴백 조회
-                    if (System.currentTimeMillis() - lastTimeUpdatedMs > 800) {
-                        pollVideoTimeFallback()
-                    }
                     val now = latestVideoTimeSec
                     if (now >= 0) {
                         val matched = cues.filter { now >= it.startSec && now <= it.endSec }
@@ -328,82 +398,6 @@ class MainActivity : AppCompatActivity() {
                 delay(100)
             }
         }
-    }
-
-    private fun pollVideoTimeFallback() {
-        val js = """
-            (function() {
-                const v = document.querySelector('video');
-                if (v && !isNaN(v.currentTime)) return v.currentTime;
-                return -1;
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js) { res ->
-            val t = res?.toDoubleOrNull() ?: -1.0
-            if (t >= 0) {
-                latestVideoTimeSec = t
-                lastTimeUpdatedMs = System.currentTimeMillis()
-            }
-        }
-    }
-
-    /**
-     * 메인 페이지 및 모든 중첩 iframe의 <video> 재생 시간을 postMessage -> AndroidBridge로 전달
-     */
-    private fun injectCrossOriginTimeTracker() {
-        val js = """
-            (function() {
-                if (!window.__reanimeTopListener) {
-                    window.__reanimeTopListener = true;
-                    window.addEventListener('message', function(e) {
-                        try {
-                            if (e.data && e.data.__reanimeTime !== undefined && window.AndroidBridge) {
-                                window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
-                            }
-                            if (e.data && e.data.__reanimeSubUrl && window.AndroidBridge) {
-                                window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
-                            }
-                        } catch(err) {}
-                    });
-
-                    const adStyle = document.createElement('style');
-                    adStyle.innerHTML = 'iframe[src*="ads"], div[id*="ad-"], div[class*="ad-banner"], .adsbygoogle, [id*="popunder"], [class*="overlay-ad"] { display: none !important; visibility: hidden !important; height: 0 !important; }';
-                    document.head.appendChild(adStyle);
-                }
-
-                function attachTrackerToWindow(win) {
-                    try {
-                        const doc = win.document;
-                        if (!doc || win.__reanimeTrackerAttached) return;
-                        win.__reanimeTrackerAttached = true;
-
-                        setInterval(function() {
-                            const vids = doc.querySelectorAll('video');
-                            for (let i = 0; i < vids.length; i++) {
-                                const v = vids[i];
-                                if (v.readyState > 0 && !isNaN(v.currentTime)) {
-                                    window.top.postMessage({ __reanimeTime: v.currentTime }, '*');
-                                    break;
-                                }
-                            }
-                            doc.querySelectorAll('video track[src]').forEach(function(tr) {
-                                if (tr.src) {
-                                    window.top.postMessage({ __reanimeSubUrl: tr.src }, '*');
-                                }
-                            });
-                        }, 150);
-
-                        const subFrames = doc.querySelectorAll('iframe');
-                        for (let j = 0; j < subFrames.length; j++) {
-                            if (subFrames[j].contentWindow) attachTrackerToWindow(subFrames[j].contentWindow);
-                        }
-                    } catch(e) {}
-                }
-
-                attachTrackerToWindow(window);
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
     }
 
     private fun hideWebDefaultSubtitles() {
@@ -482,21 +476,13 @@ class MainActivity : AppCompatActivity() {
         val scanJs = """
             (function() {
                 const tracks = [];
-                function scanDoc(doc) {
-                    try {
-                        doc.querySelectorAll('video track').forEach((t, idx) => {
-                            if (t.src) {
-                                tracks.push({
-                                    label: (t.label || t.srclang || ('자막 트랙 ' + (idx + 1))),
-                                    src: t.src
-                                });
-                            }
+                document.querySelectorAll('video track').forEach((t, idx) => {
+                    if (t.src) {
+                        tracks.push({
+                            label: (t.label || t.srclang || ('자막 트랙 ' + (idx + 1))),
+                            src: t.src
                         });
-                    } catch(e) {}
-                }
-                scanDoc(document);
-                document.querySelectorAll('iframe').forEach(f => {
-                    try { if (f.contentDocument) scanDoc(f.contentDocument); } catch(e) {}
+                    }
                 });
                 return JSON.stringify(tracks);
             })();
