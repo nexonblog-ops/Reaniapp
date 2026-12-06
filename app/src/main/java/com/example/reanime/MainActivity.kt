@@ -6,7 +6,6 @@ import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
-import android.util.Base64
 import android.view.View
 import android.view.WindowManager
 import android.webkit.*
@@ -14,6 +13,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,17 +39,22 @@ class MainActivity : AppCompatActivity() {
     private val PREFS_NAME = "reanime_prefs"
     private val KEY_GEMINI_API = "gemini_api_key"
 
+    data class SubtitleCue(val startSec: Double, val endSec: Double, val text: String)
+
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var tvNativeSubtitle: TextView
     private lateinit var menuContainer: LinearLayout
     private lateinit var btnToggleMenu: Button
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
-    // 내부적으로는 항상 ASS 포맷으로 통일해 보관
     private var rawAssContent: String = ""
-    private val detectedSubtitleUrls = linkedSetOf<String>()
+    @Volatile private var activeCues: List<SubtitleCue> = emptyList()
+    @Volatile private var latestVideoTimeSec: Double = -1.0
+    @Volatile private var lastTimeUpdatedMs: Long = 0L
 
+    private val detectedSubtitleUrls = linkedSetOf<String>()
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -64,14 +69,12 @@ class MainActivity : AppCompatActivity() {
         "adsterra.com", "hilltopads.net", "mgid.com", "adskeeper.com"
     )
 
-    // 로컬 .ASS / .SRT / .VTT 통합 첨부 처리
     private val openAssLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri?.let {
             try {
                 val bytes = contentResolver.openInputStream(it)?.use { stream -> stream.readBytes() }
                     ?: throw Exception("파일을 읽을 수 없습니다.")
 
-                // UTF-8 BOM 제거 및 인코딩 판별 (UTF-8 우선, 깨짐 시 CP949/EUC-KR 폴백)
                 val decoded = decodeSubtitleBytes(bytes)
                 val normalizedAss = if (decoded.contains("Dialogue:", ignoreCase = true)) {
                     decoded
@@ -79,15 +82,16 @@ class MainActivity : AppCompatActivity() {
                     convertVttOrSrtToAss(decoded)
                 }
 
-                val cueCount = normalizedAss.lines().count { line -> line.trimStart().startsWith("Dialogue:") }
-                if (cueCount == 0) {
+                val parsed = parseAssToCues(normalizedAss)
+                if (parsed.isEmpty()) {
                     Toast.makeText(this, "자막 대사를 찾지 못했습니다. (.ass 또는 .srt 파일인지 확인해 주세요)", Toast.LENGTH_LONG).show()
                     return@let
                 }
 
                 rawAssContent = normalizedAss
-                injectAssSubtitleToWebView(rawAssContent)
-                Toast.makeText(this, "자막 적용 완료 (총 ${cueCount}줄)", Toast.LENGTH_SHORT).show()
+                activeCues = parsed
+                hideWebDefaultSubtitles()
+                Toast.makeText(this, "자막 적용 완료 (총 ${parsed.size}줄)", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 Toast.makeText(this, "자막 파일 읽기 실패: ${e.message}", Toast.LENGTH_SHORT).show()
             }
@@ -96,7 +100,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun decodeSubtitleBytes(bytes: ByteArray): String {
         val utf8Str = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
-        // UTF-8 디코딩 시 대체 문자(\uFFFD)가 많이 발생하면 한국어 ANSI(CP949)로 재해석
         return if (utf8Str.count { it == '\uFFFD' } > 3) {
             String(bytes, Charset.forName("CP949")).removePrefix("\uFEFF")
         } else {
@@ -104,7 +107,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    inner class NativeBridge {
+        @JavascriptInterface
+        fun onVideoTime(timeSec: Double) {
+            latestVideoTimeSec = timeSec
+            lastTimeUpdatedMs = System.currentTimeMillis()
+        }
+
+        @JavascriptInterface
+        fun onSubtitleUrlFound(url: String) {
+            if (url.startsWith("http")) {
+                synchronized(detectedSubtitleUrls) {
+                    detectedSubtitleUrls.add(url)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -112,8 +132,11 @@ class MainActivity : AppCompatActivity() {
 
         webView = findViewById(R.id.webView)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
+        tvNativeSubtitle = findViewById(R.id.tvNativeSubtitle)
         menuContainer = findViewById(R.id.menuContainer)
         btnToggleMenu = findViewById(R.id.btnToggleMenu)
+
+        webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
 
         btnToggleMenu.setOnClickListener {
             if (menuContainer.visibility == View.VISIBLE) {
@@ -194,12 +217,20 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun onLoadResource(view: WebView?, url: String?) {
+                super.onLoadResource(view, url)
+                // iframe 플레이어가 비디오 스트림을 로드할 때마다 브릿지 스크립트 재주입
+                val lower = url?.lowercase() ?: ""
+                if (lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains("embed") || lower.contains("player")) {
+                    injectCrossOriginTimeTracker()
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                injectAdBlockCssAndSubtitleEngine()
-                // 페이지 재로딩 시 기존 첨부된 자막이 있으면 자동 재주입
-                if (rawAssContent.isNotEmpty()) {
-                    injectAssSubtitleToWebView(rawAssContent)
+                injectCrossOriginTimeTracker()
+                if (activeCues.isNotEmpty()) {
+                    hideWebDefaultSubtitles()
                 }
             }
         }
@@ -213,10 +244,11 @@ class MainActivity : AppCompatActivity() {
                 customView = view
                 customViewCallback = callback
 
-                // WebView를 숨기지 않고 뒤에 유지해야 JS 타이머(자막 동기화)가 절전 모드로 멈추지 않음
                 fullscreenContainer.visibility = View.VISIBLE
                 fullscreenContainer.addView(view)
 
+                // 전체화면 전환 시 자막 TextView와 + 메뉴 버튼을 최상단으로 끌어올림
+                tvNativeSubtitle.bringToFront()
                 findViewById<View>(R.id.controlOverlay).bringToFront()
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -231,6 +263,9 @@ class MainActivity : AppCompatActivity() {
 
                 customView = null
                 customViewCallback?.onCustomViewHidden()
+
+                tvNativeSubtitle.bringToFront()
+                findViewById<View>(R.id.controlOverlay).bringToFront()
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 showSystemUI()
@@ -252,7 +287,153 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        startNativeSubtitleRenderLoop()
         webView.loadUrl("https://reanime.cz/")
+    }
+
+    /**
+     * 100ms 주기로 네이티브 TextView에 현재 재생 시간의 자막 텍스트를 직접 렌더링
+     */
+    private fun startNativeSubtitleRenderLoop() {
+        scope.launch(Dispatchers.Main) {
+            while (isActive) {
+                val cues = activeCues
+                if (cues.isEmpty()) {
+                    if (tvNativeSubtitle.visibility != View.GONE) {
+                        tvNativeSubtitle.visibility = View.GONE
+                    }
+                } else {
+                    // 브릿지로 시간이 안 들어올 경우 직접 JS 폴백 조회
+                    if (System.currentTimeMillis() - lastTimeUpdatedMs > 800) {
+                        pollVideoTimeFallback()
+                    }
+                    val now = latestVideoTimeSec
+                    if (now >= 0) {
+                        val matched = cues.filter { now >= it.startSec && now <= it.endSec }
+                        if (matched.isNotEmpty()) {
+                            val combined = matched.joinToString("\n") { it.text }
+                            if (tvNativeSubtitle.text.toString() != combined) {
+                                tvNativeSubtitle.text = combined
+                            }
+                            if (tvNativeSubtitle.visibility != View.VISIBLE) {
+                                tvNativeSubtitle.visibility = View.VISIBLE
+                                tvNativeSubtitle.bringToFront()
+                                findViewById<View>(R.id.controlOverlay).bringToFront()
+                            }
+                        } else if (tvNativeSubtitle.visibility != View.GONE) {
+                            tvNativeSubtitle.visibility = View.GONE
+                        }
+                    }
+                }
+                delay(100)
+            }
+        }
+    }
+
+    private fun pollVideoTimeFallback() {
+        val js = """
+            (function() {
+                const v = document.querySelector('video');
+                if (v && !isNaN(v.currentTime)) return v.currentTime;
+                return -1;
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { res ->
+            val t = res?.toDoubleOrNull() ?: -1.0
+            if (t >= 0) {
+                latestVideoTimeSec = t
+                lastTimeUpdatedMs = System.currentTimeMillis()
+            }
+        }
+    }
+
+    /**
+     * 메인 페이지 및 모든 중첩 iframe의 <video> 재생 시간을 postMessage -> AndroidBridge로 전달
+     */
+    private fun injectCrossOriginTimeTracker() {
+        val js = """
+            (function() {
+                if (!window.__reanimeTopListener) {
+                    window.__reanimeTopListener = true;
+                    window.addEventListener('message', function(e) {
+                        try {
+                            if (e.data && e.data.__reanimeTime !== undefined && window.AndroidBridge) {
+                                window.AndroidBridge.onVideoTime(Number(e.data.__reanimeTime));
+                            }
+                            if (e.data && e.data.__reanimeSubUrl && window.AndroidBridge) {
+                                window.AndroidBridge.onSubtitleUrlFound(String(e.data.__reanimeSubUrl));
+                            }
+                        } catch(err) {}
+                    });
+
+                    const adStyle = document.createElement('style');
+                    adStyle.innerHTML = 'iframe[src*="ads"], div[id*="ad-"], div[class*="ad-banner"], .adsbygoogle, [id*="popunder"], [class*="overlay-ad"] { display: none !important; visibility: hidden !important; height: 0 !important; }';
+                    document.head.appendChild(adStyle);
+                }
+
+                function attachTrackerToWindow(win) {
+                    try {
+                        const doc = win.document;
+                        if (!doc || win.__reanimeTrackerAttached) return;
+                        win.__reanimeTrackerAttached = true;
+
+                        setInterval(function() {
+                            const vids = doc.querySelectorAll('video');
+                            for (let i = 0; i < vids.length; i++) {
+                                const v = vids[i];
+                                if (v.readyState > 0 && !isNaN(v.currentTime)) {
+                                    window.top.postMessage({ __reanimeTime: v.currentTime }, '*');
+                                    break;
+                                }
+                            }
+                            doc.querySelectorAll('video track[src]').forEach(function(tr) {
+                                if (tr.src) {
+                                    window.top.postMessage({ __reanimeSubUrl: tr.src }, '*');
+                                }
+                            });
+                        }, 150);
+
+                        const subFrames = doc.querySelectorAll('iframe');
+                        for (let j = 0; j < subFrames.length; j++) {
+                            if (subFrames[j].contentWindow) attachTrackerToWindow(subFrames[j].contentWindow);
+                        }
+                    } catch(e) {}
+                }
+
+                attachTrackerToWindow(window);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun hideWebDefaultSubtitles() {
+        val js = """
+            (function() {
+                function hideInDoc(doc) {
+                    try {
+                        if (!doc) return;
+                        if (!doc.getElementById('reanime-hide-orig-sub')) {
+                            const st = doc.createElement('style');
+                            st.id = 'reanime-hide-orig-sub';
+                            st.innerHTML = 'video::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; } .jw-captions, .vjs-text-track-display, .plyr__captions, [class*="caption"], [class*="subtitle"] { opacity: 0 !important; visibility: hidden !important; }';
+                            doc.head.appendChild(st);
+                        }
+                        doc.querySelectorAll('video').forEach(v => {
+                            if (v.textTracks) {
+                                for (let i = 0; i < v.textTracks.length; i++) {
+                                    v.textTracks[i].mode = 'hidden';
+                                }
+                            }
+                        });
+                    } catch(e) {}
+                }
+                hideInDoc(document);
+                document.querySelectorAll('iframe').forEach(f => {
+                    try { hideInDoc(f.contentDocument); } catch(e) {}
+                });
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun closeMenu() {
@@ -317,33 +498,14 @@ class MainActivity : AppCompatActivity() {
                 document.querySelectorAll('iframe').forEach(f => {
                     try { if (f.contentDocument) scanDoc(f.contentDocument); } catch(e) {}
                 });
-
-                let hasInlineCues = false;
-                function checkInline(doc) {
-                    try {
-                        const v = doc.querySelector('video');
-                        if (v && v.textTracks) {
-                            for (let i = 0; i < v.textTracks.length; i++) {
-                                if (v.textTracks[i].cues && v.textTracks[i].cues.length > 0) hasInlineCues = true;
-                            }
-                        }
-                    } catch(e) {}
-                }
-                checkInline(document);
-                document.querySelectorAll('iframe').forEach(f => {
-                    try { if (f.contentDocument) checkInline(f.contentDocument); } catch(e) {}
-                });
-
-                return JSON.stringify({ tracks: tracks, hasInlineCues: hasInlineCues });
+                return JSON.stringify(tracks);
             })();
         """.trimIndent()
 
         webView.evaluateJavascript(scanJs) { rawResult ->
             try {
                 val jsonStr = JSONObject("{\"v\":$rawResult}").getString("v")
-                val obj = JSONObject(jsonStr)
-                val tracksArr = obj.getJSONArray("tracks")
-                val hasInlineCues = obj.getBoolean("hasInlineCues")
+                val tracksArr = JSONArray(jsonStr)
 
                 val labels = mutableListOf<String>()
                 val urls = mutableListOf<String>()
@@ -367,27 +529,22 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                if (hasInlineCues) {
-                    labels.add(0, "현재 재생 중인 화면 자막 (자동 감지)")
-                    urls.add(0, "INLINE_ACTIVE_TRACK")
-                }
-
                 when {
                     urls.isEmpty() -> {
                         Toast.makeText(
                             this,
-                            "자막이 감지되지 않았습니다. 영상 재생 후 플레이어 자막(CC)을 켜거나 .ASS/.SRT 파일을 첨부해 주세요.",
+                            "자막이 감지되지 않았습니다. 영상 재생 후 플레이어 자막(CC)을 한 번 켜거나 .ASS/.SRT 파일을 첨부해 주세요.",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                     urls.size == 1 -> {
-                        handleSelectedSubtitleSource(urls[0])
+                        downloadSubtitleAndTranslate(urls[0])
                     }
                     else -> {
                         AlertDialog.Builder(this)
                             .setTitle("한국어로 번역할 원본 자막 선택")
                             .setItems(labels.toTypedArray()) { _, which ->
-                                handleSelectedSubtitleSource(urls[which])
+                                downloadSubtitleAndTranslate(urls[which])
                             }
                             .setNegativeButton("취소", null)
                             .show()
@@ -395,67 +552,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 Toast.makeText(this, "자막 탐색 오류: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun handleSelectedSubtitleSource(source: String) {
-        if (source == "INLINE_ACTIVE_TRACK") {
-            extractInlineActiveCuesAndTranslate()
-        } else {
-            downloadSubtitleAndTranslate(source)
-        }
-    }
-
-    private fun extractInlineActiveCuesAndTranslate() {
-        val js = """
-            (function() {
-                function extractFromDoc(doc) {
-                    try {
-                        const video = doc.querySelector('video');
-                        if (!video || !video.textTracks) return "";
-                        for (let i = 0; i < video.textTracks.length; i++) {
-                            const cues = video.textTracks[i].cues;
-                            if (cues && cues.length > 0) {
-                                let out = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-                                for (let j = 0; j < cues.length; j++) {
-                                    const c = cues[j];
-                                    out += "Dialogue: 0," + fmt(c.startTime) + "," + fmt(c.endTime) + ",Default,,0,0,0,," + c.text.replace(/\n/g, "\\N") + "\n";
-                                }
-                                return out;
-                            }
-                        }
-                    } catch(e) {}
-                    return "";
-                }
-                function fmt(sec) {
-                    const h = Math.floor(sec / 3600);
-                    const m = Math.floor((sec % 3600) / 60);
-                    const s = (sec % 60).toFixed(2).padStart(5, '0');
-                    return h + ":" + String(m).padStart(2, '0') + ":" + s;
-                }
-                let res = extractFromDoc(document);
-                if (res) return res;
-                const frames = document.querySelectorAll('iframe');
-                for (let f of frames) {
-                    try {
-                        if (f.contentDocument) {
-                            res = extractFromDoc(f.contentDocument);
-                            if (res) return res;
-                        }
-                    } catch(e) {}
-                }
-                return "";
-            })();
-        """.trimIndent()
-
-        webView.evaluateJavascript(js) { res ->
-            val assData = JSONObject("{\"v\":$res}").getString("v")
-            if (assData.isNotEmpty()) {
-                rawAssContent = assData
-                translateAssWithGemini(assData)
-            } else {
-                Toast.makeText(this, "화면 자막 추출에 실패했습니다.", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -479,7 +575,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // .SRT 및 .VTT 타임코드를 표준 ASS Dialogue 포맷으로 정확히 변환
     private fun convertVttOrSrtToAss(content: String): String {
         val sb = StringBuilder("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         val normalized = content.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n")
@@ -525,155 +620,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 메인 페이지 + 내부 모든 iframe 안의 <video>까지 탐지하여 자막 오버레이 동기화
-     */
-    private fun injectAdBlockCssAndSubtitleEngine() {
-        val js = """
-            (function() {
-                if (window.__reanimeEngineLoaded) return;
-                window.__reanimeEngineLoaded = true;
-
-                const style = document.createElement('style');
-                style.innerHTML = `
-                    iframe[src*="ads"], div[id*="ad-"], div[class*="ad-banner"], 
-                    .adsbygoogle, [id*="popunder"], [class*="overlay-ad"] {
-                        display: none !important;
-                        visibility: hidden !important;
-                        height: 0 !important;
+    private fun parseAssToCues(assContent: String): List<SubtitleCue> {
+        val result = mutableListOf<SubtitleCue>()
+        for (line in assContent.lines()) {
+            val trimmed = line.trimStart()
+            if (trimmed.startsWith("Dialogue:")) {
+                val cols = trimmed.substring(9).split(",")
+                if (cols.size >= 10) {
+                    val start = parseAssTimeToSec(cols[1])
+                    val end = parseAssTimeToSec(cols[2])
+                    val cleanText = cols.subList(9, cols.size).joinToString(",")
+                        .replace(Regex("""\{[^}]*\}"""), "")
+                        .replace("\\N", "\n")
+                        .replace("\\n", "\n")
+                        .trim()
+                    if (cleanText.isNotEmpty()) {
+                        result.add(SubtitleCue(start, end, cleanText))
                     }
-                    #reanime-ass-overlay {
-                        position: fixed;
-                        bottom: 11%;
-                        left: 50%;
-                        transform: translateX(-50%);
-                        z-index: 2147483647;
-                        color: #FFFFFF;
-                        font-size: 21px;
-                        font-weight: 700;
-                        text-align: center;
-                        background: rgba(0, 0, 0, 0.52);
-                        padding: 5px 14px;
-                        border-radius: 6px;
-                        text-shadow: -1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000;
-                        pointer-events: none;
-                        max-width: 92vw;
-                        line-height: 1.4;
-                        white-space: pre-wrap;
-                    }
-                    #reanime-ass-overlay:empty {
-                        display: none;
-                    }
-                    body.kr-sub-active video::cue {
-                        opacity: 0 !important;
-                        color: transparent !important;
-                        background: transparent !important;
-                    }
-                    body.kr-sub-active .jw-captions,
-                    body.kr-sub-active .vjs-text-track-display,
-                    body.kr-sub-active .plyr__captions,
-                    body.kr-sub-active [class*="subtitle"],
-                    body.kr-sub-active [class*="caption"] {
-                        opacity: 0 !important;
-                        visibility: hidden !important;
-                    }
-                `;
-                document.head.appendChild(style);
-
-                const overlay = document.createElement('div');
-                overlay.id = 'reanime-ass-overlay';
-                document.body.appendChild(overlay);
-
-                window.__assCues = [];
-
-                function parseAssTime(t) {
-                    const parts = t.trim().split(':');
-                    if (parts.length !== 3) return 0;
-                    return parseFloat(parts[0]) * 3600 + parseFloat(parts[1]) * 60 + parseFloat(parts[2]);
                 }
-
-                window.__loadAssText = function(base64Ass) {
-                    const binary = atob(base64Ass);
-                    const bytes = new Uint8Array(binary.length);
-                    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-                    const text = new TextDecoder('utf-8').decode(bytes);
-
-                    const cues = [];
-                    const lines = text.split(/\r?\n/);
-                    for (const line of lines) {
-                        const trimmed = line.trim();
-                        if (trimmed.startsWith('Dialogue:')) {
-                            const cols = trimmed.substring(9).split(',');
-                            if (cols.length >= 10) {
-                                const start = parseAssTime(cols[1]);
-                                const end = parseAssTime(cols[2]);
-                                const rawDialogue = cols.slice(9).join(',');
-                                const cleanText = rawDialogue
-                                    .replace(/\{[^}]*\}/g, '')
-                                    .replace(/\\N/g, '\n')
-                                    .replace(/\\n/g, '\n')
-                                    .trim();
-                                cues.push({ start, end, text: cleanText });
-                            }
-                        }
-                    }
-                    window.__assCues = cues;
-                    if (cues.length > 0) {
-                        document.body.classList.add('kr-sub-active');
-                    }
-                };
-
-                // 메인 문서 + 모든 iframe 내부에서 현재 재생 중인 video의 currentTime 탐색
-                function findActiveVideoTime() {
-                    const mainVideos = document.querySelectorAll('video');
-                    for (const v of mainVideos) {
-                        if (v.readyState > 0 && !isNaN(v.currentTime)) return v.currentTime;
-                    }
-                    const iframes = document.querySelectorAll('iframe');
-                    for (const f of iframes) {
-                        try {
-                            const doc = f.contentDocument || f.contentWindow.document;
-                            if (doc) {
-                                // iframe 내부 기본 외국어 자막도 함께 숨김
-                                if (window.__assCues.length > 0 && !doc.getElementById('kr-iframe-hide-style')) {
-                                    const st = doc.createElement('style');
-                                    st.id = 'kr-iframe-hide-style';
-                                    st.innerHTML = 'video::cue { opacity: 0 !important; color: transparent !important; } .jw-captions, .vjs-text-track-display, [class*="caption"], [class*="subtitle"] { opacity: 0 !important; }';
-                                    doc.head.appendChild(st);
-                                }
-                                const vids = doc.querySelectorAll('video');
-                                for (const v of vids) {
-                                    if (v.readyState > 0 && !isNaN(v.currentTime)) return v.currentTime;
-                                }
-                            }
-                        } catch(e) {}
-                    }
-                    return null;
-                }
-
-                setInterval(() => {
-                    if (window.__assCues.length === 0) {
-                        overlay.innerText = '';
-                        return;
-                    }
-                    const now = findActiveVideoTime();
-                    if (now === null) {
-                        overlay.innerText = '';
-                        return;
-                    }
-                    const active = window.__assCues.filter(c => now >= c.start && now <= c.end);
-                    overlay.innerText = active.map(c => c.text).join('\n');
-                }, 100);
-            })();
-        """.trimIndent()
-
-        webView.evaluateJavascript(js, null)
+            }
+        }
+        return result
     }
 
-    private fun injectAssSubtitleToWebView(assContent: String) {
-        injectAdBlockCssAndSubtitleEngine()
-        val base64 = Base64.encodeToString(assContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        webView.evaluateJavascript("if(window.__loadAssText) window.__loadAssText('$base64');", null)
+    private fun parseAssTimeToSec(t: String): Double {
+        val parts = t.trim().split(":")
+        if (parts.size != 3) return 0.0
+        val h = parts[0].toDoubleOrNull() ?: 0.0
+        val m = parts[1].toDoubleOrNull() ?: 0.0
+        val s = parts[2].toDoubleOrNull() ?: 0.0
+        return h * 3600.0 + m * 60.0 + s
     }
 
     private fun translateAssWithGemini(assContent: String) {
@@ -683,7 +659,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        Toast.makeText(this, "한국어 자막 번역 중... (영상 재생 시 바로 표시됩니다)", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "한국어 자막 번역 중...", Toast.LENGTH_SHORT).show()
 
         scope.launch(Dispatchers.IO) {
             try {
@@ -771,8 +747,10 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val partialAss = lines.joinToString("\n")
+                    val parsedPartial = parseAssToCues(partialAss)
                     withContext(Dispatchers.Main) {
-                        injectAssSubtitleToWebView(partialAss)
+                        activeCues = parsedPartial
+                        hideWebDefaultSubtitles()
                     }
 
                     if (endIdx < originalTexts.size) {
