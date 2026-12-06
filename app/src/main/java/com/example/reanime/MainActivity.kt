@@ -37,6 +37,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -200,6 +201,65 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveTitleViaFreeSources(koreanQuery: String): String {
+        // 1순위: AniList 공식 공개 API (API 키 불필요, 무제한 무료, 한국어 애니 제목/유의어 매칭 지원)
+        try {
+            val gql = """
+                query (${'$'}search: String) {
+                  Media(search: ${'$'}search, type: ANIME, sort: POPULARITY_DESC) {
+                    title { english romaji }
+                  }
+                }
+            """.trimIndent()
+            val payload = JSONObject().apply {
+                put("query", gql)
+                put("variables", JSONObject().put("search", koreanQuery))
+            }
+            val req = Request.Builder()
+                .url("https://graphql.anilist.co")
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Accept", "application/json")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: ""
+                    val media = JSONObject(body).optJSONObject("data")?.optJSONObject("Media")
+                    val titleObj = media?.optJSONObject("title")
+                    val eng = titleObj?.optString("english", "")?.takeIf { it.isNotBlank() && it != "null" }
+                    val rom = titleObj?.optString("romaji", "")?.takeIf { it.isNotBlank() && it != "null" }
+                    if (!eng.isNullOrBlank()) return eng
+                    if (!rom.isNullOrBlank()) return rom
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 2순위: 구글 번역 무료 공개 API (Gemini 할당량과 완전히 무관)
+        try {
+            val encoded = URLEncoder.encode(koreanQuery, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ko&tl=en&dt=t&q=$encoded"
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("User-Agent", "Mozilla/5.0")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: ""
+                    val rootArr = JSONArray(body)
+                    val sentences = rootArr.getJSONArray(0)
+                    val sb = StringBuilder()
+                    for (i in 0 until sentences.length()) {
+                        sb.append(sentences.getJSONArray(i).getString(0))
+                    }
+                    val translated = sb.toString().trim()
+                    if (translated.isNotBlank()) return translated
+                }
+            }
+        } catch (_: Exception) {}
+
+        return ""
+    }
+
     private fun translateAnimeTitleAndSearch(koreanQuery: String) {
         val cached = searchTitleCache[koreanQuery]
         if (!cached.isNullOrBlank()) {
@@ -208,79 +268,68 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (isSearchingTitle) return
-
-        val apiKey = getSavedApiKey()
-        if (apiKey.isBlank()) {
-            Toast.makeText(this, "한글 검색 변환을 위해 먼저 + 버튼에서 Gemini API 키를 등록해 주세요.", Toast.LENGTH_LONG).show()
-            return
-        }
-
         isSearchingTitle = true
         Toast.makeText(this, "'$koreanQuery' 영문 제목 변환 검색 중...", Toast.LENGTH_SHORT).show()
 
         scope.launch(Dispatchers.IO) {
             try {
-                val prompt = """
-                    Convert this Korean anime title into its exact official English or Romaji title used on MyAnimeList / AniList.
-                    Output ONLY the single best title string, nothing else. No quotes, no explanations.
-                    Examples:
-                    "드래곤볼" -> Dragon Ball
-                    "블랙클로버" -> Black Clover
-                    "장송의 프리렌" -> Frieren: Beyond Journey's End
-                    "귀멸의 칼날" -> Demon Slayer: Kimetsu no Yaiba
-                    Korean query: $koreanQuery
-                """.trimIndent()
+                // 1) 무료 AniList + 구글 번역으로 먼저 즉시 변환 (HTTP 429 없음)
+                var translatedTitle = resolveTitleViaFreeSources(koreanQuery)
 
-                val requestJson = JSONObject().apply {
-                    put("contents", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("role", "user")
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().put("text", prompt))
+                // 2) 무료 소스 실패 시에만 Gemini API 보조 호출
+                if (translatedTitle.isBlank()) {
+                    val apiKey = getSavedApiKey()
+                    if (apiKey.isNotBlank()) {
+                        val prompt = """
+                            Convert this Korean anime title into its exact official English or Romaji title.
+                            Output ONLY the single title string, nothing else.
+                            Korean query: $koreanQuery
+                        """.trimIndent()
+
+                        val requestJson = JSONObject().apply {
+                            put("contents", JSONArray().apply {
+                                put(JSONObject().apply {
+                                    put("role", "user")
+                                    put("parts", JSONArray().apply {
+                                        put(JSONObject().put("text", prompt))
+                                    })
+                                })
                             })
-                        })
-                    })
-                    put("generationConfig", JSONObject().apply {
-                        put("temperature", 0.1)
-                    })
-                }
-
-                var translatedTitle = ""
-                var lastErr = ""
-
-                for (modelName in SEARCH_FALLBACK_MODELS) {
-                    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent"
-                    val req = Request.Builder()
-                        .url(endpoint)
-                        .addHeader("x-goog-api-key", apiKey)
-                        .addHeader("Content-Type", "application/json")
-                        .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
-                        .build()
-
-                    val result = httpClient.newCall(req).execute().use { resp ->
-                        val body = resp.body?.string() ?: ""
-                        if (resp.isSuccessful) {
-                            Pair(true, body)
-                        } else {
-                            lastErr = "HTTP ${resp.code}"
-                            Pair(false, body)
+                            put("generationConfig", JSONObject().apply {
+                                put("temperature", 0.1)
+                            })
                         }
-                    }
 
-                    if (result.first) {
-                        translatedTitle = JSONObject(result.second)
-                            .getJSONArray("candidates")
-                            .getJSONObject(0)
-                            .getJSONObject("content")
-                            .getJSONArray("parts")
-                            .getJSONObject(0)
-                            .getString("text")
-                            .trim()
-                            .removeSurrounding("\"")
-                            .lineSequence()
-                            .firstOrNull()
-                            ?.trim() ?: ""
-                        if (translatedTitle.isNotEmpty()) break
+                        for (modelName in SEARCH_FALLBACK_MODELS) {
+                            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent"
+                            val req = Request.Builder()
+                                .url(endpoint)
+                                .addHeader("x-goog-api-key", apiKey)
+                                .addHeader("Content-Type", "application/json")
+                                .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+                                .build()
+
+                            val result = httpClient.newCall(req).execute().use { resp ->
+                                val body = resp.body?.string() ?: ""
+                                Pair(resp.isSuccessful, body)
+                            }
+
+                            if (result.first) {
+                                translatedTitle = JSONObject(result.second)
+                                    .getJSONArray("candidates")
+                                    .getJSONObject(0)
+                                    .getJSONObject("content")
+                                    .getJSONArray("parts")
+                                    .getJSONObject(0)
+                                    .getString("text")
+                                    .trim()
+                                    .removeSurrounding("\"")
+                                    .lineSequence()
+                                    .firstOrNull()
+                                    ?.trim() ?: ""
+                                if (translatedTitle.isNotEmpty()) break
+                            }
+                        }
                     }
                 }
 
@@ -292,12 +341,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "한글 제목 변환 실패 ($lastErr) — 잠시 후 다시 시도해 주세요.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "제목을 찾지 못했습니다. 영문 제목으로 입력해 주세요.", Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "한글 제목 변환 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "검색 오류: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             } finally {
                 isSearchingTitle = false
@@ -326,7 +375,6 @@ class MainActivity : AppCompatActivity() {
 
                     setTimeout(function() {
                         const clickables = Array.from(document.querySelectorAll('button, a, div[role="button"], span'));
-                        // 서치 페이지의 'Apply' 또는 홈 화면의 'Filter' 버튼 찾기
                         const actionBtn = clickables.find(el => {
                             const txt = (el.textContent || '').trim();
                             return (txt === 'Apply' || txt.startsWith('Filter')) && el.offsetParent !== null;
